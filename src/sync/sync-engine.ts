@@ -2198,6 +2198,15 @@ async function runSync(manual = false, pushLimit?: number): Promise<number> {
       recordError('sync.historyCompaction', err);
     });
 
+    // Fire-and-forget: a repository still on a legacy sync salt is moved to the
+    // current format (crypto-migration.ts) — after this sync has released its
+    // lock, since the move syncs and takes the lock itself.
+    setTimeout(() => {
+      import('./crypto-migration').then((m) => m.maybeMigrateRepository()).catch((err) => {
+        recordError('sync.cryptoMigration', err);
+      });
+    }, 0);
+
     // Fire-and-forget, once per device: seal device names / Paranoid flags the
     // registry still holds in the clear, and squash the history that held them.
     // (Imported lazily: a static import would close more module cycles through db/vault.)
@@ -2392,7 +2401,17 @@ async function compactSnapshot(pat: string, repo: string, encKey: CryptoKey) {
     const initialChangelogSha = changelogFile.sha;
 
     // Decrypt changelog entries for merging
+    const encryptedIds = entries.filter((e) => e.data?._enc !== undefined).map((e) => e.id);
     entries = await decryptChangeEntries(encKey, entries, { allowPlaintext: !savedSalt });
+    const opened = new Set(entries.map((e) => e.id));
+    // Entries this key cannot open while a key change is under way are another
+    // device's, pushed under the old key and not re-keyed yet (the change was cut
+    // short after its commit point): folding without them would clear them from
+    // the changelog for good. Wait for the change to finish (it re-keys them).
+    if (encryptedIds.some((id) => !opened.has(id)) && await getFile(pat, repo, ROTATION_MARKER_FILE)) {
+      recordSyncMessage('compaction.rotationPending', 'Compaction waits: a sync-key change has not re-keyed every change yet');
+      return;
+    }
 
     // Apply all changelog entries to snapshot — except those a reset superseded
     // (a failed changelog reset must not fold them back in for good).
@@ -2495,6 +2514,8 @@ interface ForcePushOptions {
    *  carry the remote changelog over re-encrypted from this old key instead of
    *  emptying it — what other devices pushed meanwhile is kept. */
   rekeyChangelogFrom?: CryptoKey;
+  /** No "Force push complete" toast (the automatic move to the current format). */
+  quiet?: boolean;
 }
 
 /**
@@ -2646,7 +2667,7 @@ export async function forcePushHoldingLock(options: ForcePushOptions = {}): Prom
     lastSyncCompletedAt = Date.now();
     reportProgress('done', 'Sync complete', 1.0);
     notifySyncSuccess();
-    toast('Force push complete', 'success');
+    if (!options.quiet) toast('Force push complete', 'success');
     return localData;
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return null;

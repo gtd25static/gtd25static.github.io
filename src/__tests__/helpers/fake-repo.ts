@@ -34,6 +34,8 @@ class FakeRepo {
   refs = new Map<string, string>();
   /** Time budgets callers passed to getBinaryFile, in call order. */
   downloadTimeouts: Array<number | undefined> = [];
+  /** Called before every write (a test can throw here, or write something of its own). */
+  beforeWrite: ((path: string, branch: string) => void) | null = null;
   private counter = 0;
 
   reset(): void {
@@ -41,6 +43,7 @@ class FakeRepo {
     this.refs.clear();
     this.downloadTimeouts = [];
     this.counter = 0;
+    this.beforeWrite = null;
   }
 
   private put(obj: Obj): string {
@@ -97,6 +100,15 @@ class FakeRepo {
   }
 
   writeBytes(path: string, bytes: Uint8Array, branch = DEFAULT_BRANCH, expectedSha?: string): string {
+    if (this.beforeWrite) {
+      const hook = this.beforeWrite;
+      this.beforeWrite = null; // a hook that writes must not re-enter itself
+      try {
+        hook(path, branch);
+      } finally {
+        if (this.beforeWrite === null) this.beforeWrite = hook;
+      }
+    }
     const files = this.headTree(branch);
     const current = files.get(path);
     if (current && expectedSha !== undefined && expectedSha !== current) throw new Error('CONFLICT');

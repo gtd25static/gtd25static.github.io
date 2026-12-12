@@ -5,7 +5,7 @@ import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { deriveVaultKek } from '../../db/vault-kdf';
 import { wrapDek, unwrapDek, generateDek, exportDekRaw } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, createVerifier, encryptBlob } from '../../sync/crypto';
+import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, unlockWithPassphrase, lock, isUnlocked, __resetVaultStateForTests,
 } from '../../db/vault';
@@ -70,7 +70,7 @@ describe('vault KDF (Argon2id)', () => {
       dekWrappedByPass: await wrapDek(legacyKek, dek),
       passSalt,
       // no `kdf` field -> treated as legacy PBKDF2
-      verifier: await createVerifier(dek),
+      verifier: await createLegacyVerifier(dek), // as an older build wrote it
       secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
       idleTimeoutMinutes: 15,
       migrationState: 'done',

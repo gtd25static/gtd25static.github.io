@@ -42,9 +42,33 @@ afterEach(() => {
   localStorage.clear();
 });
 
+/** Unlock as a build without the v2 writers would (no re-seal inside the unlock), then switch them on. */
+async function unlockWithoutReseal(): Promise<void> {
+  __setWriteV2ForTests(false);
+  expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+  __setWriteV2ForTests(true);
+}
+
 describe('re-seal at rest', () => {
-  it('rewrites every DEK ciphertext as v2; content, backups and cache intact; idempotent', async () => {
+  it('the first unlock of this build re-seals everything, with progress, and tells other tabs to reload once', async () => {
+    const { publish, subscribe } = await import('../../crypto/migration-progress').then((m) => ({ publish: m.getCryptoMigrationProgress, subscribe: m.subscribeCryptoMigration }));
+    const seen: string[] = [];
+    const off = subscribe(() => { const p = publish(); if (p) seen.push(p.kind); });
+    const channel = new BroadcastChannel('gtd25-tabs');
+    const heard: unknown[] = [];
+    channel.addEventListener('message', (e) => heard.push((e as MessageEvent).data));
     expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    off();
+    await new Promise((r) => setTimeout(r, 20));
+    channel.close();
+    expect(await countLegacyAtRest()).toBe(0);
+    expect(seen).toContain('device');
+    expect(heard).toContainEqual({ type: 'reload' });
+    for (const m of X.markers) expect(await text()).toContain(m);
+  });
+
+  it('rewrites every DEK ciphertext as v2; content, backups and cache intact; idempotent', async () => {
+    await unlockWithoutReseal();
     const before = await text();
     expect(await countLegacyAtRest()).toBeGreaterThan(10);
 
@@ -67,7 +91,7 @@ describe('re-seal at rest', () => {
   });
 
   it('every way in still opens the re-sealed vault', async () => {
-    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    await unlockWithoutReseal();
     await resealAtRest(vault.getDEK()!);
     vault.lock();
 
@@ -91,7 +115,7 @@ describe('re-seal at rest', () => {
   });
 
   it('never overwrites a row another tab changed between read and write', async () => {
-    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    await unlockWithoutReseal();
     // Simulate a concurrent edit: the moment the re-seal reads, the task is edited.
     const realAll = db.backendDB.bind(db);
     let edited = false;
@@ -109,12 +133,54 @@ describe('re-seal at rest', () => {
     expect((await db.tasks.get('t1'))?.title).toBe('EDITED_MEANWHILE');
   });
 
-  it('the device audit is clean afterwards (wraps aside: rewritten when their key is used)', async () => {
+  it('after a passphrase unlock the device audit is clean but for the wraps whose key was not used', async () => {
     expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
-    await resealAtRest(vault.getDEK()!);
     const report = await auditDevice();
-    const legacy = report.lines.filter((l) => l.legacy > 0).map((l) => l.what);
-    // Only wraps whose KEK this unlock did not hold remain (and slot 1 until the unlock rewrites it).
-    for (const w of legacy) expect(w).toMatch(/^vault: (passphrase|security key|remote-unlock) wraps?$/);
+    const legacy = report.lines.filter((l) => l.legacy > 0).map((l) => l.what).sort();
+    // (and the salt this device last synced with: legacy until the repository moves)
+    expect(legacy).toEqual(['sync key derivation (last repository)', 'vault: remote-unlock wraps', 'vault: security key wraps']);
+    // Each is rewritten when its key is used.
+    vault.lock();
+    expect(await vault.unlockWithSecurityKey()).toBe(true);
+    vault.lock();
+    const ruk = b64((legacyPhoneLocal().remoteApproverFor as Record<string, { ruk: string }>)[X.laptop].ruk);
+    expect(await vault.unlockWithRemoteKey(ruk)).toBe(true);
+    expect((await auditDevice()).lines.filter((l) => l.legacy > 0).map((l) => l.what)).toEqual(['sync key derivation (last repository)']);
+  });
+
+  it('later unlocks neither scan again nor show the dialog', async () => {
+    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    expect((await db.localSettings.get('local'))?.atRestFormat).toBe(2);
+    vault.lock();
+    const { getCryptoMigrationProgress, subscribeCryptoMigration } = await import('../../crypto/migration-progress');
+    const seen: unknown[] = [];
+    const off = subscribeCryptoMigration(() => { if (getCryptoMigrationProgress()) seen.push(getCryptoMigrationProgress()); });
+    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    off();
+    expect(seen).toEqual([]);
+  });
+});
+
+describe('the secondary passphrase on the first unlock after the update', () => {
+  it('looks like a real first unlock: the same dialog, and slot 2 keeps the format it had', async () => {
+    const before = (await db.vault.get('vault'))!.wrappedDek2!;
+    expect(atob(before).length).toBe(72); // set before slot binding (fixtures)
+    const { getCryptoMigrationProgress, subscribeCryptoMigration } = await import('../../crypto/migration-progress');
+    const totals: number[] = [];
+    const off = subscribeCryptoMigration(() => { const p = getCryptoMigrationProgress(); if (p?.kind === 'device') totals.push(p.total); });
+    expect(await vault.unlockWithPassphrase(X.secondary)).toBe(true);
+    off();
+    expect(totals.length).toBeGreaterThan(0);
+    expect(Math.max(...totals)).toBeGreaterThan(10);
+    const after = (await db.vault.get('vault'))!.wrappedDek2!;
+    expect(after).not.toBe(before); // fresh garbage
+    expect(atob(after).length).toBe(72); // same shape as before: no format change to give it away
+    expect((await db.localSettings.get('local'))?.atRestFormat).toBe(2);
+  });
+
+  it('a normal unlock leaves slot 2 exactly as it was', async () => {
+    const before = (await db.vault.get('vault'))!.wrappedDek2!;
+    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    expect((await db.vault.get('vault'))!.wrappedDek2).toBe(before);
   });
 });

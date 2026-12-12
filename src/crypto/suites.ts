@@ -29,9 +29,11 @@ export const ACCEPT_LEGACY = true;
 
 /**
  * Whether this build writes envelopes. Off, it writes the legacy formats only
- * (readers first: a build that can read v2 ships before any build writes it).
+ * (readers first). On: every key writes v2 except a sync key from a legacy
+ * (PBKDF2) salt, whose repository older builds may still share — until the
+ * repository moves to a v2 salt (sync/crypto-migration.ts).
  */
-export const WRITE_V2 = false;
+export const WRITE_V2 = true;
 
 let writeV2 = WRITE_V2;
 

@@ -103,7 +103,9 @@ export async function reinitVaultWithPlaceholders(vault: Vault, realDek: CryptoK
   const newVault: Vault = {
     id: 'vault',
     dekWrappedByPass: await wrapDek(duressKek, newDek, 'slot1'),
-    wrappedDek2: await generateGarbageSlot(),
+    // In the format slot 2 had: a normal unlock never rewrites slot 2, so a
+    // slot 2 that changed format here would mark this as the unlock that did.
+    wrappedDek2: await generateGarbageSlot(vault.wrappedDek2),
     passSalt: vault.passSalt,
     kdf: vault.kdf,
     prfSalt: vault.prfSalt,

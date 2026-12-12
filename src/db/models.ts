@@ -401,6 +401,9 @@ export interface LocalSettings {
   // When this device last rewrote its stored rows that were not plain at-rest
   // ciphertext (db/vault-migration rewriteLegacyAtRestRows) — once per device.
   atRestRewrittenAt?: number;
+  // Paranoid Mode: the at-rest store was re-sealed in this ciphertext format (2 =
+  // the v2 envelope, db/vault-reseal.ts) — every later unlock skips the scan.
+  atRestFormat?: number;
   // Paranoid Mode (device-local; not synced). Persistent record of the mode;
   // the synchronous gate flag lives in localStorage ('gtd25-paranoid').
   paranoidEnabled?: boolean;

@@ -50,6 +50,7 @@ import {
 } from './crypto';
 import { syncNow, forcePushHoldingLock, endSyncSession, rekeyRemoteChangelog, SYNC_LOCK_NAME, SNAPSHOT_FILE, ROTATION_MARKER_FILE } from './sync-engine';
 import { isCompatibleVersion } from './version';
+import { isKeyringSalt } from '../crypto/keys';
 import { hasPendingEntries } from './change-log';
 import {
   getSyncPat, rememberSyncPassword, forgetSyncPassword,
@@ -57,7 +58,7 @@ import {
 } from './sync-credentials';
 import {
   BLOB_BRANCH, KEEP_PATH, KEEP_CONTENT_BASE64, blobPath, ensureBlobBranch, sealSharedBlob, decryptSharedBlob,
-  sharedBlobDownloadTimeoutMs, paddedLength, withBlobBranchLock, readableLiveBlobIds,
+  sharedBlobDownloadTimeoutMs, isCurrentSealedBlob, withBlobBranchLock, readableLiveBlobIds,
 } from './shared-blobs';
 import { rekeyAllBackups } from './remote-backups';
 import { publishOwnRegistryEntry, remacRegistry } from './remote-unlock';
@@ -128,9 +129,43 @@ export async function discardUnfinishedRotation(): Promise<void> {
   await forgetPreviousSyncPassword();
 }
 
+export interface RotateOptions {
+  /** No toasts, and the first sync is not a manual one (it honours a rate-limit pause). */
+  quiet?: boolean;
+  /**
+   * The automatic move to the current format (sync/crypto-migration.ts): the
+   * password is the one in use. Re-checked inside the sync lock — the
+   * repository still on a legacy salt and `newPassword` opening the key in
+   * use — or a change this device has pinned to resume; otherwise nothing is
+   * started (another tab, device or the user got there first).
+   */
+  moveOnly?: boolean;
+}
+
+// A rotation running in this tab (the automatic move must not start beside one).
+let rotationsInFlight = 0;
+
+export function isRotationInFlight(): boolean {
+  return rotationsInFlight > 0;
+}
+
 export async function rotateSyncKey(
   newPassword: string,
   onProgress: (progress: RotationProgress) => void = () => {},
+  options: RotateOptions = {},
+): Promise<RotationResult> {
+  rotationsInFlight++;
+  try {
+    return await rotateSyncKeyNow(newPassword, onProgress, options);
+  } finally {
+    rotationsInFlight--;
+  }
+}
+
+async function rotateSyncKeyNow(
+  newPassword: string,
+  onProgress: (progress: RotationProgress) => void,
+  options: RotateOptions,
 ): Promise<RotationResult> {
   const local = await db.localSettings.get('local');
   const pat = await getSyncPat();
@@ -146,7 +181,7 @@ export async function rotateSyncKey(
   // 1. Up to date under the old key: pulled, and nothing left to push.
   onProgress({ phase: 'syncing' });
   endSyncSession(); // remote entries cached under the old key must not be re-pushed
-  if ((await syncNow(true)) < 0) {
+  if ((await syncNow(!options.quiet)) < 0) {
     throw new Error('Could not sync before changing the password. Check the connection and try again.');
   }
   if (await hasPendingEntries()) {
@@ -176,15 +211,31 @@ export async function rotateSyncKey(
   // already moved, or leave the vault holding a password the remote did not have.
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   return inCriticalSection<RotationResult>(() => holdVaultLock(async () => (locks
-    ? await locks.request(SYNC_LOCK_NAME, () => rotateHoldingLock(creds, keys, onProgress))
-    : await rotateHoldingLock(creds, keys, onProgress))));
+    ? await locks.request(SYNC_LOCK_NAME, () => rotateHoldingLock(creds, keys, onProgress, options))
+    : await rotateHoldingLock(creds, keys, onProgress, options))));
+}
+
+/** The automatic move's re-check, inside the sync lock (see RotateOptions.moveOnly). */
+async function moveStillWanted(creds: Creds, { newPassword, oldKey, oldSalt }: Keys): Promise<boolean> {
+  if ((await db.syncMeta.get('sync-meta'))?.keyRotation) return true; // resuming this device's own
+  const snapshot = await getFile(creds.pat, creds.repo, SNAPSHOT_FILE);
+  const remoteSalt = snapshot ? (JSON.parse(snapshot.data) as SyncData).encryptionSalt : undefined;
+  if (!remoteSalt || isKeyringSalt(remoteSalt) || remoteSalt !== oldSalt) return false;
+  // The stored password must be the one in use (a key typed at a prompt with
+  // "remember" unticked leaves an older one stored): it must derive this key.
+  return checkVerifier(await deriveKey(newPassword, oldSalt), await createVerifier(oldKey));
 }
 
 async function rotateHoldingLock(
   creds: Creds,
-  { newPassword, oldPassword, oldKey, oldSalt }: Keys,
+  keys: Keys,
   onProgress: (progress: RotationProgress) => void,
+  options: RotateOptions = {},
 ): Promise<RotationResult> {
+  const { newPassword, oldPassword, oldKey, oldSalt } = keys;
+  if (options.moveOnly && !(await moveStillWanted(creds, keys))) {
+    throw new Error('The repository no longer needs moving (or not with this password)');
+  }
   // 2. The new key: pinned now, or the pin of an unfinished rotation — this
   //    device's, or the one the remote mark carries (started on another device).
   const marker = await getFile(creds.pat, creds.repo, ROTATION_MARKER_FILE);
@@ -255,7 +306,7 @@ async function rotateHoldingLock(
   await rememberSyncPassword(newPassword);
   let encrypted: SyncData | null = null;
   try {
-    encrypted = await forcePushHoldingLock({ backupExisting: false, rekeyChangelogFrom: oldKey });
+    encrypted = await forcePushHoldingLock({ backupExisting: false, rekeyChangelogFrom: oldKey, quiet: options.quiet });
     // A push can fail AFTER its snapshot landed (the changelog step, or a reply
     // lost on the way back): then the remote is on the new key already.
     if (!encrypted) encrypted = await committedSnapshot(creds, newKey, newSalt);
@@ -465,10 +516,10 @@ async function rotateBlobBranch(
     if (!existing) legacyOnDefault.push(path);
     const asIs = async (): Promise<GitTreeEntry> =>
       existing ?? { path, mode: '100644', type: 'blob', sha: await createBlobBase64(pat, repo, b64encode(bytes)) };
-    // Already rotated (a retry) — and padded: a file an older version rotated
-    // without padding is re-sealed (only a padded file is exactly this long).
+    // Already rotated (a retry) — and in the format the new key writes now: a
+    // file an older version rotated (unpadded, or single-shot) is re-sealed.
     const underNewKey = await opensWith(newKey, bytes, blobId);
-    if (underNewKey && bytes.length === paddedLength(underNewKey.length) + 28) {
+    if (underNewKey && isCurrentSealedBlob(newKey, bytes, underNewKey.length)) {
       tree.push(await asIs());
       continue;
     }

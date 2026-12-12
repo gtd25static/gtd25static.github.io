@@ -6,7 +6,7 @@ import type { KdfParams } from '../../db/vault-kdf';
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, createVerifier, encryptBlob } from '../../sync/crypto';
+import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, isUnlocked, confirmCurrentPassphrase, checkPassphrase,
   setSecondaryPassphrase, rekeyVault, changePassphrase, __resetVaultStateForTests,
@@ -104,7 +104,7 @@ describe('the lock screen', () => {
       id: 'vault',
       dekWrappedByPass: await wrapDek(await deriveKey(MAIN, passSalt), dek),
       passSalt,
-      verifier: await createVerifier(dek),
+      verifier: await createLegacyVerifier(dek), // as an older build wrote it
       secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
       idleTimeoutMinutes: 15,
       migrationState: 'done',

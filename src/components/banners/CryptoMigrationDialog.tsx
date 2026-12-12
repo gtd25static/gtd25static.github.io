@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { getCryptoMigrationProgress, subscribeCryptoMigration } from '../../sync/crypto-migration';
+import { getCryptoMigrationProgress, subscribeCryptoMigration } from '../../crypto/migration-progress';
 import { RotationProgressDialog } from '../settings/RotationProgressDialog';
 
 /**
@@ -14,6 +14,7 @@ export function CryptoMigrationDialog() {
     return (
       <RotationProgressDialog
         progress={progress.rotation}
+        labels={{ snapshot: 'Rewriting your data in the current format' }}
         title="Updating the encryption"
         intro="Keep this window open until this finishes — usually under a minute. Everything in your sync repository is being re-encrypted in the current, stronger format. Your password does not change."
       />

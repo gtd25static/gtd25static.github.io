@@ -19,7 +19,7 @@ import {
   encryptSyncData, decryptSyncData, cacheEncryptionKey, getCachedSalt, encryptChangeEntries, decryptChangeEntries,
 } from '../../sync/crypto';
 import { syncNow, endSyncSession, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { BLOB_BRANCH, KEEP_PATH, blobPath, blobAad, decryptSharedBlob, paddedLength, sealSharedBlob } from '../../sync/shared-blobs';
+import { BLOB_BRANCH, KEEP_PATH, blobPath, blobAad, decryptSharedBlob, paddedLength, sealSharedBlob, sealedBlobLength } from '../../sync/shared-blobs';
 import { BACKUP_FILES } from '../../sync/remote-backups';
 import { publishOwnRegistryEntry, readAuthenticRegistry, buildRegistryEntry, REGISTRY_PATH, type RegistryTombstone } from '../../sync/remote-unlock';
 import { deriveRegistryMacKey, registryMac, registryEntryBytes, verifyRegistryMac } from '../../sync/remote-unlock-crypto';
@@ -119,7 +119,7 @@ describe('rotateSyncKey rotates the whole repo', () => {
       // size no longer gives the file's away.
       expect(await decryptSharedBlob(newKey, bytes!, blobId)).toEqual(plain);
       await expect(decryptSharedBlob(newKey, bytes!, 'other-id')).rejects.toBeTruthy();
-      expect(bytes!.length).toBe(paddedLength(plain.length) + 28);
+      expect(bytes!.length).toBe(sealedBlobLength(plain.length)); // chunked v2 under the new (keyring) key
       await expect(decryptLegacyBytes(oldKey, bytes!)).rejects.toBeTruthy();
     }
     expect(fakeRepo.historyLength(BLOB_BRANCH)).toBe(1);

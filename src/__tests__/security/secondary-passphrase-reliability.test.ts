@@ -7,7 +7,7 @@ import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { setMigrationBypass } from '../../db/vault-middleware';
 import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, createVerifier, encryptBlob } from '../../sync/crypto';
+import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, isUnlocked,
   setSecondaryPassphrase, changePassphrase, __resetVaultStateForTests,
@@ -101,7 +101,7 @@ describe('secondary passphrase survives main-passphrase changes', () => {
       id: 'vault',
       dekWrappedByPass: await wrapDek(await deriveKey(REAL, passSalt), dek),
       passSalt,
-      verifier: await createVerifier(dek),
+      verifier: await createLegacyVerifier(dek), // as an older build wrote it
       secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
       idleTimeoutMinutes: 15,
       migrationState: 'done',

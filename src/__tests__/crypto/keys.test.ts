@@ -38,8 +38,8 @@ describe('sync salts', () => {
     expect(parseSalt(`$g2a$m=65536,t=2,p=1$${b64}`).kind).toBe('argon2id');
   });
 
-  it('this build still mints legacy sync salts (readers first)', () => {
-    expect(isKeyringSalt(generateSyncSalt())).toBe(false);
+  it('this build mints v2 (keyring) sync salts', () => {
+    expect(isKeyringSalt(generateSyncSalt())).toBe(true);
   });
 });
 
@@ -63,8 +63,8 @@ describe('sync keyring', () => {
     expect(await deriveRegistryMacKey('correct horse battery staple', salt)).toBe(ring.registryMac);
     expect(await deriveRegistrySealKey(ring.registryMac)).toBe(ring.registrySeal);
     expect(keyringOf(ring.content)).toBe(ring);
-    // A keyring key writes envelopes (once this build writes them at all).
-    expect(writesLegacy(ring.content)).toBe(true); // WRITE_V2 is off in this build
+    // A keyring key writes envelopes.
+    expect(writesLegacy(ring.content)).toBe(false);
     expect(ring.content.extractable).toBe(false);
     expect(ring.registryMac.algorithm.name).toBe('HMAC');
   });

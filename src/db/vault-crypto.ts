@@ -13,7 +13,7 @@
 // additional data) still open from any slot; vault.ts rewrites each one bound
 // the next time it holds the KEK that opens it.
 
-import { decryptBlob, encryptBytes, encryptLegacyBytes, decryptLegacyBytes, writesLegacy } from '../sync/crypto';
+import { decryptBlob, encryptBytes, encryptLegacyBytes, decryptLegacyBytes, writesLegacy, markLegacyWriteKey } from '../sync/crypto';
 import { ctx, isEnvelopeText, sealBytes, openBytes, envelopeBytesToText, textToEnvelopeBytes } from '../crypto/envelope';
 
 /** Where a wrap lives; each slot has its own binding. */
@@ -118,11 +118,15 @@ export async function unwrapDek(kek: CryptoKey, wrapped: string, slot?: WrapSlot
  * byte-shaped like a real secondary-passphrase wrap, so slot 2's contents never
  * reveal whether one is set up.
  */
-export async function generateGarbageSlot(): Promise<string> {
+export async function generateGarbageSlot(like?: string): Promise<string> {
   const [kek, dek] = await Promise.all([
     crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']),
     generateDek(),
   ]);
+  // Shaped like `like` (the slot 2 it replaces) when given: a slot 2 that never
+  // changes format on its own must not change it here either (see vault-reinit).
+  if (like !== undefined && isLegacyWrap(like)) return wrapDek(kek, dek); // from before slot binding
+  if (like !== undefined && isPreEnvelopeWrap(like)) markLegacyWriteKey(kek); // bound, before envelopes
   return wrapDek(kek, dek, 'slot2');
 }
 

@@ -1,56 +1,68 @@
 // The move to the v2 formats, done by the app on its own (the user chose that
 // over a button):
 //
-//  - the repository: once a device of this build is unlocked, in the
-//    foreground and online, with the sync password at hand, it re-encrypts the
-//    whole repository under a v2 (Argon2id keyring) salt — a sync-password
-//    "change" to the same password (sync/key-rotation.ts), which every step of
-//    is resumable from any device. The other devices follow with the password
-//    they already store: the new salt names its own derivation, and their
-//    password opens its verifier.
+//  - the repository: a device of this build WITHOUT Paranoid Mode (a Paranoid
+//    one cannot be locked while the move holds its vault open, so there it runs
+//    only when the user asks, from Settings → Diagnostics), in the foreground
+//    and online, with the sync password stored, re-encrypts the whole
+//    repository under a v2 (Argon2id keyring) salt — a sync-password "change"
+//    to the same password (sync/key-rotation.ts), every step of which is
+//    resumable. The other devices follow with the password they already store:
+//    the new salt names its own derivation, and their password opens its verifier.
 //  - this device's at-rest store (Paranoid Mode): re-sealed under the same DEK
-//    at unlock (db/vault-reseal.ts).
+//    inside the unlock, before the app is shown (db/vault.ts, db/vault-reseal.ts).
 //
 // Both show a progress dialog that asks to keep the window open (the user asked
-// for it); an interruption is resumed at the next opportunity either way.
+// for it). Everything cheap is checked BEFORE the dialog shows, so a move that
+// cannot run now (another device mid-way, a password change of the user's
+// own pending) neither flashes it nor retries in a loop.
 
 import { db } from '../db';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
-import { getDEK, getVaultSecrets, isUnlocked } from '../db/vault';
-import { resealAtRest, countLegacyAtRest } from '../db/vault-reseal';
+import { getVaultSecrets, isUnlocked } from '../db/vault';
 import { isKeyringSalt } from '../crypto/keys';
 import { writesV2 } from '../crypto/suites';
-import { getCachedSalt } from './crypto';
-import { rotateSyncKey, type RotationProgress } from './key-rotation';
+import { getCachedSalt, getCachedEncryptionKey, deriveKey, checkVerifier, createVerifier } from './crypto';
+import { rotateSyncKey, isRotationInFlight } from './key-rotation';
+import { getFile } from './github-api';
+import { ROTATION_MARKER_FILE } from './sync-engine';
+import { getSyncPat, forgetPreviousSyncPassword } from './sync-credentials';
 import { recordError } from '../lib/diagnostics';
+import { publishCryptoMigration } from '../crypto/migration-progress';
 
-export type CryptoMigrationProgress =
-  | { kind: 'repository'; rotation: RotationProgress }
-  | { kind: 'device'; done: number; total: number };
+const publish = publishCryptoMigration;
 
-let progress: CryptoMigrationProgress | null = null;
-const listeners = new Set<() => void>();
+// After a failure, wait before trying again — longer each time (a flaky
+// connection, a precondition that does not clear on its own), and across
+// restarts: every launch would otherwise start a full re-encryption.
+const BACKOFF_KEY = 'gtd25-crypto-move';
+const FIRST_RETRY_MS = 15 * 60_000;
+const MAX_RETRY_MS = 24 * 60 * 60_000;
+// A mark another device left this recently is a move (or a password change)
+// under way there: joined, both would upload every file. Older is abandoned.
+const FRESH_MARK_MS = 60 * 60_000;
 
-function publish(next: CryptoMigrationProgress | null): void {
-  progress = next;
-  for (const l of listeners) l();
-}
-
-export function subscribeCryptoMigration(cb: () => void): () => void {
-  listeners.add(cb);
-  return () => listeners.delete(cb);
-}
-
-export function getCryptoMigrationProgress(): CryptoMigrationProgress | null {
-  return progress;
-}
-
-// After a failure, wait before trying again (a flaky connection, another device
-// mid-way): every sync would otherwise start a full re-encryption.
-const RETRY_AFTER_MS = 15 * 60_000;
-let lastRepoAttemptAt = 0;
 let repoRunning = false;
-let deviceRunning = false;
+// Unit tests sync against fakes all the time; only the ones about this move turn it on.
+let enabled = import.meta.env?.MODE !== 'test';
+
+interface Backoff { failures: number; nextAt: number }
+
+function readBackoff(): Backoff {
+  try {
+    const v = JSON.parse(localStorage.getItem(BACKOFF_KEY) ?? 'null') as Backoff | null;
+    return v && typeof v.failures === 'number' && typeof v.nextAt === 'number' ? v : { failures: 0, nextAt: 0 };
+  } catch {
+    return { failures: 0, nextAt: 0 };
+  }
+}
+
+function writeBackoff(b: Backoff | null): void {
+  try {
+    if (b) localStorage.setItem(BACKOFF_KEY, JSON.stringify(b));
+    else localStorage.removeItem(BACKOFF_KEY);
+  } catch { /* no storage: in-memory retries only */ }
+}
 
 async function storedSyncPassword(): Promise<string | null> {
   if (isParanoidFlagSet()) return getVaultSecrets()?.syncPassword ?? null;
@@ -63,28 +75,75 @@ function foregroundAndOnline(): boolean {
   return true;
 }
 
-/**
- * Re-encrypt the repository under a v2 salt if it is still on a legacy one.
- * Called after a successful sync. Returns true when it ran to the end.
- */
-export async function maybeMigrateRepository(now: number = Date.now()): Promise<boolean> {
-  if (!writesV2() || repoRunning) return false;
+/** Whether `password` derives `key` under `salt` (the stored password is the one in use). */
+async function passwordOpens(password: string, salt: string, key: CryptoKey): Promise<boolean> {
+  return checkVerifier(await deriveKey(password, salt), await createVerifier(key));
+}
+
+type Plan = 'start' | 'resume' | 'nothing';
+
+/** What to do, from what is cheap to know. Settles a local pin another device finished. */
+async function plan(password: string, now: number): Promise<Plan> {
   const salt = getCachedSalt();
-  if (!salt || isKeyringSalt(salt)) return false;
-  if (isParanoidFlagSet() && !isUnlocked()) return false;
-  if (!foregroundAndOnline() || now - lastRepoAttemptAt < RETRY_AFTER_MS) return false;
+  const key = getCachedEncryptionKey();
+  if (!salt || !key) return 'nothing';
+  const local = await db.localSettings.get('local');
+  const pat = await getSyncPat();
+  if (!pat || !local?.githubRepo) return 'nothing';
+  const pin = (await db.syncMeta.get('sync-meta'))?.keyRotation;
+
+  if (pin) {
+    // Only a move of this kind (to a v2 salt, with this same password) is ours
+    // to resume; a password change the user started is theirs to finish.
+    if (!isKeyringSalt(pin.newSalt)) return 'nothing';
+    if (!(await checkVerifier(await deriveKey(password, pin.newSalt), pin.newVerifier))) return 'nothing';
+    if (salt === pin.newSalt && !(await getFile(pat, local.githubRepo, ROTATION_MARKER_FILE))) {
+      // Committed and finished — by another device: nothing left but this pin.
+      await db.syncMeta.update('sync-meta', { keyRotation: undefined });
+      await forgetPreviousSyncPassword();
+      return 'nothing';
+    }
+    return 'resume';
+  }
+
+  if (isKeyringSalt(salt)) return 'nothing'; // moved already
+  if (!(await passwordOpens(password, salt, key))) return 'nothing'; // a stale stored password
+  const mark = await getFile(pat, local.githubRepo, ROTATION_MARKER_FILE);
+  if (mark) {
+    try {
+      const startedAt = Number((JSON.parse(mark.data) as { startedAt?: unknown }).startedAt) || 0;
+      if (now - startedAt < FRESH_MARK_MS) return 'nothing'; // under way elsewhere
+    } catch {
+      return 'nothing'; // not ours to judge
+    }
+  }
+  return 'start';
+}
+
+/**
+ * Re-encrypt the repository under a v2 salt if it is still on a legacy one, or
+ * finish this device's own interrupted move. Called after a successful sync,
+ * and (`manual`) from Settings. Returns true when a move ran to the end.
+ */
+export async function maybeMigrateRepository(now: number = Date.now(), opts: { manual?: boolean } = {}): Promise<boolean> {
+  if (!enabled || !writesV2() || repoRunning || isRotationInFlight()) return false;
+  if (isParanoidFlagSet() && (!opts.manual || !isUnlocked())) return false;
+  if (!foregroundAndOnline()) return false;
+  const backoff = readBackoff();
+  if (!opts.manual && now < backoff.nextAt) return false;
   const password = await storedSyncPassword();
-  if (!password) return false; // the key is held in memory only: another device migrates
+  if (!password) return false; // the key is held in memory only: another device moves it
   repoRunning = true;
-  lastRepoAttemptAt = now;
   try {
+    if ((await plan(password, now)) === 'nothing') return false;
     publish({ kind: 'repository', rotation: { phase: 'syncing' } });
-    await rotateSyncKey(password, (rotation) => publish({ kind: 'repository', rotation }));
+    await rotateSyncKey(password, (rotation) => publish({ kind: 'repository', rotation }), { quiet: true, moveOnly: true });
+    writeBackoff(null);
     return true;
   } catch (err) {
-    // E.g. a password change of the user's own is pending (it is theirs to
-    // finish), the connection dropped, another device is doing this right now.
     recordError('cryptoMigration.repository', err);
+    const failures = backoff.failures + 1;
+    writeBackoff({ failures, nextAt: now + Math.min(MAX_RETRY_MS, FIRST_RETRY_MS * 2 ** (failures - 1)) });
     return false;
   } finally {
     repoRunning = false;
@@ -92,30 +151,14 @@ export async function maybeMigrateRepository(now: number = Date.now()): Promise<
   }
 }
 
-/** Re-seal this device's at-rest store if anything in it is still legacy. Called after unlock. */
-export async function maybeResealDevice(): Promise<boolean> {
-  if (!writesV2() || deviceRunning || !isParanoidFlagSet()) return false;
-  const dek = getDEK();
-  if (!dek) return false;
-  deviceRunning = true;
-  try {
-    if ((await countLegacyAtRest()) === 0) return false;
-    publish({ kind: 'device', done: 0, total: 1 });
-    await resealAtRest(dek, ({ done, total }) => publish({ kind: 'device', done, total }));
-    return true;
-  } catch (err) {
-    recordError('cryptoMigration.device', err);
-    return false;
-  } finally {
-    deviceRunning = false;
-    publish(null);
-  }
+/** Tests only. */
+export function __enableCryptoMigrationForTests(on: boolean): void {
+  enabled = on;
 }
 
 /** Tests only. */
 export function __resetCryptoMigrationForTests(): void {
-  lastRepoAttemptAt = 0;
   repoRunning = false;
-  deviceRunning = false;
+  writeBackoff(null);
   publish(null);
 }

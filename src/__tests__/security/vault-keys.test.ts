@@ -76,7 +76,8 @@ describe('vault-crypto: slot-bound wraps', () => {
 
   it('a garbage slot is shaped like a real bound wrap and opens with nothing', async () => {
     const dek = await generateDek();
-    const kek = await deriveKey('passphrase', generateSalt());
+    // A vault KEK as this build derives it (Argon2id: not a legacy-writing key).
+    const kek = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     const real = await wrapDek(kek, dek, 'slot2');
     const garbage = await generateGarbageSlot();
 

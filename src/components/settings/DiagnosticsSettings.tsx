@@ -12,6 +12,7 @@ import { db } from '../../db';
 import { auditDevice, mergeReports, type AuditReport } from '../../crypto/audit';
 import { auditRepository } from '../../sync/repo-audit';
 import { getSyncPat } from '../../sync/sync-credentials';
+import { maybeMigrateRepository } from '../../sync/crypto-migration';
 
 function fmtBytes(n?: number): string {
   if (n == null) return '—';
@@ -72,6 +73,21 @@ export function DiagnosticsSettings() {
       setAudit(report);
     } catch (err) {
       toast(`Audit failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setAuditing(false);
+    }
+  }
+
+  // The same move a device without Paranoid Mode makes by itself after a sync;
+  // on a Paranoid device it only runs from here (it holds the vault open).
+  async function moveRepository() {
+    setAuditing(true);
+    try {
+      const moved = await maybeMigrateRepository(Date.now(), { manual: true });
+      toast(moved
+        ? 'The sync repository is now in the current format.'
+        : 'Nothing to update now (already current, another device is on it, or the password is not stored here) — see Recent errors if unsure.',
+      moved ? 'success' : 'info');
     } finally {
       setAuditing(false);
     }
@@ -149,9 +165,14 @@ export function DiagnosticsSettings() {
       <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-700">
         <div className="flex items-center justify-between">
           <h3 className="font-medium">Encryption audit</h3>
-          <Button size="sm" variant="secondary" onClick={() => void runAudit()} disabled={auditing}>
-            {auditing ? 'Checking…' : 'Check encryption'}
-          </Button>
+          <div className="flex gap-2">
+            <Button size="sm" variant="secondary" onClick={() => void moveRepository()} disabled={auditing}>
+              Update repository
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => void runAudit()} disabled={auditing}>
+              {auditing ? 'Checking…' : 'Check encryption'}
+            </Button>
+          </div>
         </div>
         <p className="text-xs text-zinc-400 dark:text-zinc-500">
           Which format everything encrypted on this device and in the sync repository is in. Reads only; downloads the shared files to look at them.

@@ -1,4 +1,4 @@
-export const SYNC_VERSION = 12;
+export const SYNC_VERSION = 13;
 
 export function isCompatibleVersion(remote: number | undefined): boolean {
   return (remote ?? 0) <= SYNC_VERSION;

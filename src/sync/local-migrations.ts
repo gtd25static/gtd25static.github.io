@@ -131,6 +131,13 @@ const localMigrations: LocalMigration[] = [
     toVersion: 12,
     migrate: async () => {},
   },
+  {
+    // No-op here: v13 changes ciphertext formats only. A Paranoid device's
+    // at-rest store is re-sealed inside its next unlock (db/vault-reseal.ts).
+    fromVersion: 12,
+    toVersion: 13,
+    migrate: async () => {},
+  },
 ];
 
 export async function runLocalMigrations(database: Gtd25DB, from: number, to: number): Promise<void> {

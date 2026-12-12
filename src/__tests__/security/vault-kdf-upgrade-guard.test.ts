@@ -6,7 +6,7 @@ import type { KdfParams } from '../../db/vault-kdf';
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, createVerifier, encryptBlob } from '../../sync/crypto';
+import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, unlockWithPassphrase, isUnlocked, lock,
   setSecondaryPassphrase, __resetVaultStateForTests,
@@ -40,7 +40,7 @@ async function craftLegacyVault(): Promise<void> {
     id: 'vault',
     dekWrappedByPass: await wrapDek(legacyKek, dek),
     passSalt,
-    verifier: await createVerifier(dek),
+    verifier: await createLegacyVerifier(dek), // as an older build wrote it
     secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
     idleTimeoutMinutes: 15,
     migrationState: 'done',

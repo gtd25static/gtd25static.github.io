@@ -520,6 +520,11 @@ export async function decryptChangeEntries(
 
 // --- Verifier ---
 
+/** A check value as builds before envelopes wrote it (tests seeding old data; nothing else). */
+export async function createLegacyVerifier(key: CryptoKey): Promise<string> {
+  return encryptLegacyBlob(key, VERIFIER_PLAINTEXT);
+}
+
 /** What a verifier checks: the sync key, a vault's DEK, an export's key. */
 export type VerifierScope = 'sync' | 'vault' | 'export';
 

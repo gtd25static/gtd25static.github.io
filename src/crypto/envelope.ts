@@ -48,6 +48,11 @@ export function ctx(purpose: Purpose, bind = ''): CryptoContext {
   return { purpose, bind };
 }
 
+/** The 4-byte header of an envelope of `suite`. Exported for the chunked suite (sync/shared-blobs.ts). */
+export function envelopeHeader(suite: number): Uint8Array {
+  return header(suite);
+}
+
 function header(suite: number): Uint8Array {
   return new Uint8Array([...MAGIC, suite]);
 }

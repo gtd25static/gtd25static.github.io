@@ -23,8 +23,12 @@ import {
   getRef, createRef, updateRef, getCommit, getTree, createTree, createCommit, createBlobBase64,
   type GitTreeEntry,
 } from './github-api';
-import { encryptBytes, decryptBytes, decryptLegacyBytes, getCachedEncryptionKey } from './crypto';
-import { ctx, isEnvelopeBytes } from '../crypto/envelope';
+import { encryptBytes, decryptBytes, decryptLegacyBytes, getCachedEncryptionKey, writesLegacy } from './crypto';
+import { ctx, isEnvelopeBytes, envelopeAad, envelopeHeader, envelopeSuite } from '../crypto/envelope';
+import { SUITE_AES256GCM, SUITE_STREAM_AES256GCM } from '../crypto/suites';
+import { keyringBits, keyringOf } from '../crypto/keys';
+import { cobblestoneDecrypt, cobblestoneEncrypt } from '../crypto/stream';
+import { concatBytes } from '../crypto/bytes';
 import { getActiveAtRestKey } from '../db/vault-middleware';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
 import { recordError } from '../lib/diagnostics';
@@ -162,23 +166,93 @@ function blobAadV2(blobId: string): Uint8Array {
   return new TextEncoder().encode(`sharedBlob:v2:${blobId}`);
 }
 
+// --- v2: chunked (Cobblestone-128) under a key of the sync keyring ---
+//
+// A shared file can be 30 MB: one AEAD call over all of it is what the "Right
+// Answers" say not to do. Under a v2 sync key a file is the envelope header
+// (suite 0x03) followed by C2SP chunked encryption, whose input key is an HKDF
+// subkey of the sync keyring and whose context is the envelope's additional data
+// (header, purpose, blob id) — so it opens for this file only, and its built-in
+// commitment means no other key opens it at all.
+
+const STREAM_KEY_LABEL = 'gtd25/v2/shared-blob-stream';
+const STREAM_HEADER = 56; // Cobblestone salt + commitment
+const STREAM_CHUNK = 16 * 1024;
+const TAG = 16;
+
+async function streamKeyFor(key: CryptoKey): Promise<Uint8Array | null> {
+  const ring = keyringOf(key);
+  if (!ring) return null;
+  const bits = await keyringBits(ring, STREAM_KEY_LABEL);
+  try {
+    return bits.slice(0, 16); // Cobblestone-128: a 16-byte input key
+  } finally {
+    bits.fill(0);
+  }
+}
+
+/**
+ * Bytes on the wire for a file of `size` bytes, in the largest format this
+ * build writes (chunked v2) — for transfer time budgets.
+ */
+export function sealedBlobLength(size: number): number {
+  const framed = paddedLength(size);
+  return 4 + STREAM_HEADER + framed + TAG * (Math.floor(framed / STREAM_CHUNK) + 1);
+}
+
+/** True when `bytes` (which open to `plainLength` bytes) are already in the format `key` writes now. */
+export function isCurrentSealedBlob(key: CryptoKey, bytes: Uint8Array, plainLength: number): boolean {
+  const framed = paddedLength(plainLength);
+  if (writesLegacy(key)) return !isEnvelopeBytes(bytes) && bytes.length === framed + 12 + TAG;
+  if (keyringOf(key)) return envelopeSuite(bytes) === SUITE_STREAM_AES256GCM && bytes.length === sealedBlobLength(plainLength);
+  return envelopeSuite(bytes) === SUITE_AES256GCM && bytes.length === 4 + 12 + framed + TAG;
+}
+
 /** Encrypt a shared file's bytes for the wire: framed, padded, bound to its id. */
 export async function sealSharedBlob(key: CryptoKey, plaintext: Uint8Array, blobId: string): Promise<Uint8Array> {
   const framed = new Uint8Array(paddedLength(plaintext.length));
   new DataView(framed.buffer).setUint32(0, plaintext.length);
   framed.set(plaintext, LENGTH_PREFIX_BYTES);
+  if (!writesLegacy(key)) {
+    const streamKey = await streamKeyFor(key);
+    if (streamKey) {
+      try {
+        const head = envelopeHeader(SUITE_STREAM_AES256GCM);
+        return concatBytes(head, await cobblestoneEncrypt(streamKey, framed, envelopeAad(head, ctx('shared-blob', blobId))));
+      } finally {
+        streamKey.fill(0);
+      }
+    }
+  }
   return encryptBytes(key, framed, ctx('shared-blob', blobId), blobAadV2(blobId));
 }
 
+async function openStream(key: CryptoKey, bytes: Uint8Array, blobId: string): Promise<Uint8Array> {
+  const streamKey = await streamKeyFor(key);
+  if (!streamKey) throw new Error('A chunked shared file needs a v2 sync key');
+  try {
+    return await cobblestoneDecrypt(streamKey, bytes.subarray(4), envelopeAad(bytes.subarray(0, 4), ctx('shared-blob', blobId)));
+  } finally {
+    streamKey.fill(0);
+  }
+}
+
 /**
- * Open a shared file's bytes from the wire: padded (since 2026-10-04), bound to
- * its id without padding, or — written before 2026-10-03 — unbound. Older files
- * gain the padding and the binding at the next sync-password change, which
- * re-encrypts them all.
+ * Open a shared file's bytes from the wire: v2 (chunked, or single-shot), padded
+ * (since 2026-10-04), bound to its id without padding, or — written before
+ * 2026-10-03 — unbound. Older files gain the current format at the next
+ * sync-key change, which re-encrypts them all.
  */
 export async function decryptSharedBlob(key: CryptoKey, bytes: Uint8Array, blobId: string): Promise<Uint8Array> {
   let framed: Uint8Array | null = null;
-  if (isEnvelopeBytes(bytes)) {
+  if (envelopeSuite(bytes) === SUITE_STREAM_AES256GCM) {
+    try {
+      framed = await openStream(key, bytes, blobId);
+    } catch {
+      // Not openable as chunked v2: a legacy file whose IV began so is tried below.
+    }
+  }
+  if (!framed && isEnvelopeBytes(bytes)) {
     // v2: always framed and padded, bound to its id; a failure here is final
     // unless the bytes are a legacy file whose random IV began with the magic.
     try {
@@ -186,7 +260,7 @@ export async function decryptSharedBlob(key: CryptoKey, bytes: Uint8Array, blobI
     } catch {
       // Not openable as v2 (nor as a padded legacy file): the older formats below.
     }
-  } else {
+  } else if (!framed) {
     try {
       framed = await decryptLegacyBytes(key, bytes, blobAadV2(blobId));
     } catch {
@@ -290,7 +364,7 @@ export async function uploadSharedBlob(blobId: string, plaintext: Uint8Array): P
 
 /** Time budget for downloading a file of `size` bytes (unknown: the folder cap). */
 export function sharedBlobDownloadTimeoutMs(size?: number): number {
-  return transferTimeoutMs(paddedLength(size ?? MAX_SHARED_FOLDER_BYTES) + 28);
+  return transferTimeoutMs(sealedBlobLength(size ?? MAX_SHARED_FOLDER_BYTES));
 }
 
 /**

@@ -23,13 +23,16 @@ const KEEP_AWAKE_MS = 15_000;
  *  - a modal <dialog> above everything, Settings included, that Escape can't
  *    dismiss and that has no close button: it goes when the rotation ends;
  *  - the browser asks before the page is closed or reloaded;
- *  - a Paranoid vault's idle auto-lock is held off meanwhile (a lock mid-way
- *    drops the credentials the rotation needs). Content stays covered by this
- *    dialog, and a manual lock or lock-when-hidden still lock as usual — as
- *    does the idle lock once the device has slept past its window (db/vault).
+ *  - a Paranoid vault does not lock meanwhile (a lock mid-way drops the
+ *    credentials the rotation needs): every lock — idle, manual, hotkey,
+ *    lock-when-hidden, another tab's — waits for it to end (db/vault
+ *    holdVaultLock), content covered by this dialog. That is why the automatic
+ *    move to the current format never starts by itself on a Paranoid device.
  */
-export function RotationProgressDialog({ progress, title, intro, device }: {
+export function RotationProgressDialog({ progress, title, intro, device, labels }: {
   progress: RotationProgress | null;
+  /** Step labels to use instead of the password change's. */
+  labels?: Partial<Record<RotationPhase, string>>;
   /** Overrides for the automatic move to the current encryption format (CryptoMigrationDialog). */
   title?: string;
   intro?: string;
@@ -109,7 +112,7 @@ export function RotationProgressDialog({ progress, title, intro, device }: {
                 {state === 'pending' && <span className="h-2 w-2 rounded-full bg-zinc-300 dark:bg-zinc-600" />}
               </span>
               <span className={state === 'pending' ? 'text-zinc-400 dark:text-zinc-500' : 'text-zinc-800 dark:text-zinc-100'}>
-                {step.label}{count}
+                {labels?.[step.phase] ?? step.label}{count}
               </span>
             </li>
           );

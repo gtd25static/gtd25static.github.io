@@ -8,7 +8,7 @@ import { resetDb } from '../helpers/db-helpers';
 import { installWebAuthnMock, uninstallWebAuthnMock } from '../helpers/webauthn-mock';
 import { setMigrationBypass, decryptRow, type Row } from '../../db/vault-middleware';
 import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, createVerifier, encryptBlob } from '../../sync/crypto';
+import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, unlockWithRemoteKey, unlockWithSecurityKey, isUnlocked, getDEK,
   rekeyVault, changePassphrase, checkPassphrase, setSecondaryPassphrase, setVaultSecrets, getVaultSecrets,
@@ -179,7 +179,7 @@ describe('rekeyVault rewrites the device under a new key', () => {
       id: 'vault',
       dekWrappedByPass: await wrapDek(await deriveKey(REAL, passSalt), dek),
       passSalt,
-      verifier: await createVerifier(dek),
+      verifier: await createLegacyVerifier(dek), // as an older build wrote it
       secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
       idleTimeoutMinutes: 15,
       migrationState: 'done',

@@ -115,6 +115,15 @@ const migrations: RemoteMigration[] = [
     toVersion: 12,
     migrate: (data) => ({ ...data, syncVersion: 12 }),
   },
+  {
+    // v13: ciphertext in the v2 envelope (crypto/envelope.ts) and sync salts that
+    // name an Argon2id keyring (crypto/keys.ts). Nothing in the data changes —
+    // a v12 build cannot read either, and must not write beside them: the bump
+    // makes it stop and update instead.
+    fromVersion: 12,
+    toVersion: 13,
+    migrate: (data) => ({ ...data, syncVersion: 13 }),
+  },
 ];
 
 export function runRemoteMigrations(data: SyncData, from: number, to: number): SyncData {

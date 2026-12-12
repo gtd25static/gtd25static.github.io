@@ -6,7 +6,7 @@ import { resetDb } from '../helpers/db-helpers';
 import { installWebAuthnMock, uninstallWebAuthnMock, prfOutputFor } from '../helpers/webauthn-mock';
 import { wrapDek, generateDek, isLegacyWrap, importKekFromBytes } from '../../db/vault-crypto';
 import { deriveVaultKek, type KdfParams } from '../../db/vault-kdf';
-import { generateSalt, createVerifier, encryptBlob } from '../../sync/crypto';
+import { generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, unlockWithSecurityKey, unlockWithRemoteKey, isUnlocked,
   setSecondaryPassphrase, checkPassphrase, addSecurityKey, wrapDekWithRuk, __resetVaultStateForTests,
@@ -53,7 +53,7 @@ async function seedLegacyVault(withSecondary: boolean): Promise<CryptoKey> {
     passSalt,
     kdf: TEST_KDF,
     prfSalt: generateSalt(),
-    verifier: await createVerifier(dek),
+    verifier: await createLegacyVerifier(dek), // as an older build wrote it
     secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
     idleTimeoutMinutes: 15,
     maxUnlockAttempts: 10,
@@ -121,7 +121,9 @@ describe('wraps written before binding', () => {
     expect((await db.tasks.get('t1'))?.title).not.toContain('FIRE_THE_CFO'); // and did its job
     const vault = (await db.vault.get('vault'))!;
     expect(isLegacyWrap(vault.dekWrappedByPass)).toBe(false);
-    expect(isLegacyWrap(vault.wrappedDek2!)).toBe(false);
+    // Fresh garbage in the shape slot 2 had: a normal unlock never changes it,
+    // so a change here would mark this as the unlock that used it.
+    expect(isLegacyWrap(vault.wrappedDek2!)).toBe(true);
   });
 
   it('a security-key wrap written before binding opens once, then is bound', async () => {

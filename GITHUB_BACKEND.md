@@ -207,6 +207,22 @@ The salt is public material by design — it must be readable by a new device be
 Use a memory-hard KDF (Argon2id) instead if your runtime has one available and you can guarantee it works in
 production (see the CSP lesson in §14).
 
+**What gtd25 does since 2026-12-12 (prefer this):** a self-describing salt names the derivation, so the parameters
+travel wherever the salt does and a later change is a new salt, not a new field:
+
+```
+salt   = "$g2a$m=65536,t=3,p=1$" + base64(16 random bytes)       (bare base64 = legacy PBKDF2-600k)
+master = Argon2id(passphrase, salt bytes, m, t, p) → 32 bytes     (in a Web Worker: hash-wasm blocks its thread)
+keys   = HKDF-SHA256(master, salt = "<app>-sync-keyring-v2", info = "<app>/v2/<purpose>") per use
+```
+
+Refuse parameters outside fixed bounds (a repository writer chooses the salt). Every ciphertext is a versioned
+envelope — `"GTD" ‖ suite ‖ nonce ‖ AES-256-GCM`, text form `"g." + base64` — authenticated with additional data
+`header ‖ purpose ‖ 0x00 ‖ binding` (record type:id, blob id, slot…), so it opens for nothing else. Large files use
+C2SP chunked encryption (Cobblestone) under an HKDF subkey. Moving an existing repository = a passphrase "change" to
+the same passphrase: other devices follow with the passphrase they store, older builds are stopped by the sync
+version. See `src/crypto/` and THREAT_MODEL.md.
+
 ### Verifier
 
 Store in the snapshot, plaintext-adjacent:
