@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Input } from '../ui/Input';
 import { Button } from '../ui/Button';
 import { db } from '../../db';
-import { deriveKey, generateSalt, checkVerifier, cacheEncryptionKey } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, checkVerifier, cacheEncryptionKey } from '../../sync/crypto';
 import { getFile } from '../../sync/github-api';
 import { onEncryptionPasswordNeeded, offEncryptionPasswordNeeded, syncNow } from '../../sync/sync-engine';
 import { getSyncPat, rememberSyncPassword } from '../../sync/sync-credentials';
@@ -68,7 +68,7 @@ export function EncryptionPasswordModal() {
           return;
         }
         // Setting up encryption for the first time
-        const newSalt = generateSalt();
+        const newSalt = generateSyncSalt();
         const key = await deriveKey(password, newSalt);
         cacheEncryptionKey(key, newSalt);
 

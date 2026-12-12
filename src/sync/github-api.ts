@@ -495,6 +495,29 @@ export async function getCommit(pat: string, repo: string, sha: string, signal?:
   return { treeSha: json.tree.sha, parents };
 }
 
+/**
+ * How many commits `branch` has and which is its first (root) — two requests
+ * whatever the length (the commits list, one per page, and its last page).
+ * Null when the branch has none. History is linear here (every write is a
+ * fast-forward or a squash), so the last commit listed is the root.
+ */
+export async function getHistoryEnds(pat: string, repo: string, branch: string, signal?: AbortSignal): Promise<{ commits: number; root: string } | null> {
+  const page = (n: number) => gitUrl(repo, `commits?sha=${encodeURIComponent(branch)}&per_page=1&page=${n}`);
+  const first = await apiFetch(pat, page(1), undefined, signal);
+  if (first.status === 404 || first.status === 409) return null; // no such branch / empty repository
+  if (!first.ok) throw new Error(`GitHub API error (listCommits): ${first.status}`);
+  const last = /[?&]page=(\d+)>;\s*rel="last"/.exec(first.headers.get('Link') ?? '');
+  if (!last) {
+    const json = await first.json();
+    return Array.isArray(json) && json[0]?.sha ? { commits: 1, root: String(json[0].sha) } : null;
+  }
+  const resp = await apiFetch(pat, page(Number(last[1])), undefined, signal);
+  if (!resp.ok) throw new Error(`GitHub API error (listCommits): ${resp.status}`);
+  const json = await resp.json();
+  if (!Array.isArray(json) || !json[0]?.sha) throw new Error('Malformed commits response');
+  return { commits: Number(last[1]), root: String(json[0].sha) };
+}
+
 /** The repo's default branch name (e.g. 'main' / 'master'). */
 export async function getDefaultBranch(pat: string, repo: string, signal?: AbortSignal): Promise<string> {
   const resp = await apiFetch(pat, `https://api.github.com/repos/${repo}`, undefined, signal);

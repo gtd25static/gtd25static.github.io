@@ -174,12 +174,12 @@ describe('the sync token check', () => {
 describe('a shared file\'s bytes are bound to its id', () => {
   it('bytes moved to another file\'s place do not open there; old unbound files still open', async () => {
     const { blobAad, decryptSharedBlob } = await import('../../sync/shared-blobs');
-    const { encryptBytes } = await import('../../sync/crypto');
+    const { encryptLegacyBytes } = await import('../../sync/crypto');
     const key = await syncKey();
-    const a = await encryptBytes(key, new TextEncoder().encode('file A'), blobAad('A'));
+    const a = await encryptLegacyBytes(key, new TextEncoder().encode('file A'), blobAad('A'));
     expect(new TextDecoder().decode(await decryptSharedBlob(key, a, 'A'))).toBe('file A');
     await expect(decryptSharedBlob(key, a, 'B')).rejects.toBeTruthy();
-    const legacy = await encryptBytes(key, new TextEncoder().encode('old file'));
+    const legacy = await encryptLegacyBytes(key, new TextEncoder().encode('old file'));
     expect(new TextDecoder().decode(await decryptSharedBlob(key, legacy, 'C'))).toBe('old file');
   });
 });

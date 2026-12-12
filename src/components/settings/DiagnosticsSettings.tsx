@@ -8,6 +8,10 @@ import {
   type FeatureReport,
 } from '../../lib/diagnostics';
 import { getVaultSnapshot } from '../../db/vault';
+import { db } from '../../db';
+import { auditDevice, mergeReports, type AuditReport } from '../../crypto/audit';
+import { auditRepository } from '../../sync/repo-audit';
+import { getSyncPat } from '../../sync/sync-credentials';
 
 function fmtBytes(n?: number): string {
   if (n == null) return '—';
@@ -43,6 +47,35 @@ export function DiagnosticsSettings() {
     void getStorageEstimate().then((e) => { if (active) setEstimate(e); });
     return () => { active = false; };
   }, []);
+
+  const [audit, setAudit] = useState<AuditReport | null>(null);
+  const [auditing, setAuditing] = useState(false);
+
+  // Which format every ciphertext here (and, when sync is set up and the PAT is
+  // at hand, in the repository) is in. Counts and kinds only, never content.
+  async function runAudit() {
+    setAuditing(true);
+    try {
+      const device = await auditDevice();
+      const local = await db.localSettings.get('local');
+      const pat = local?.syncEnabled && local.githubRepo ? await getSyncPat() : null;
+      let report = device;
+      if (pat && local?.githubRepo) {
+        try {
+          report = mergeReports(device, await auditRepository(pat, local.githubRepo));
+        } catch (err) {
+          report = mergeReports(device, { lines: [], legacy: 0, notes: [`The repository could not be checked: ${err instanceof Error ? err.message : String(err)}`] });
+        }
+      } else {
+        report = mergeReports(device, { lines: [], legacy: 0, notes: ['The repository was not checked (sync is off, or the vault is locked).'] });
+      }
+      setAudit(report);
+    } catch (err) {
+      toast(`Audit failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setAuditing(false);
+    }
+  }
 
   async function copyReport() {
     const report = {
@@ -111,6 +144,34 @@ export function DiagnosticsSettings() {
             ? `Enabled · ${vault.unlocked ? 'unlocked' : 'locked'} · security key ${vault.hasSecurityKey ? 'enrolled' : 'not enrolled'}`
             : 'Disabled'}
         </p>
+      </div>
+
+      <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-700">
+        <div className="flex items-center justify-between">
+          <h3 className="font-medium">Encryption audit</h3>
+          <Button size="sm" variant="secondary" onClick={() => void runAudit()} disabled={auditing}>
+            {auditing ? 'Checking…' : 'Check encryption'}
+          </Button>
+        </div>
+        <p className="text-xs text-zinc-400 dark:text-zinc-500">
+          Which format everything encrypted on this device and in the sync repository is in. Reads only; downloads the shared files to look at them.
+        </p>
+        {audit && (
+          <div className="space-y-1" data-testid="encryption-audit">
+            <p className={`text-xs font-medium ${audit.legacy === 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+              {audit.legacy === 0 ? 'Everything checked is in the current format.' : `${audit.legacy} item(s) still in an older format.`}
+            </p>
+            <ul className="space-y-0.5">
+              {audit.lines.map((l) => (
+                <li key={`${l.where}:${l.what}`} className="flex justify-between gap-2 text-xs">
+                  <span className="text-zinc-500 dark:text-zinc-400">{l.where === 'device' ? 'Device' : 'Repository'} · {l.what}</span>
+                  <span className={`font-mono ${l.legacy ? 'text-amber-600 dark:text-amber-400' : ''}`}>{l.v2} current{l.legacy ? ` · ${l.legacy} older` : ''}</span>
+                </li>
+              ))}
+            </ul>
+            {audit.notes.map((n) => <p key={n} className="text-xs text-zinc-400 dark:text-zinc-500">{n}</p>)}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-700">

@@ -23,6 +23,12 @@ function bytesFromBase64(b64: string): Uint8Array {
   return out;
 }
 
+function base64FromBytes(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
 class FakeRepo {
   objects = new Map<string, Obj>();
   refs = new Map<string, string>();
@@ -44,7 +50,8 @@ class FakeRepo {
   }
 
   private headTree(branch: string): Map<string, string> {
-    const head = this.refs.get(branch);
+    // A ref may also name a commit, as GitHub's contents API accepts one.
+    const head = this.refs.get(branch) ?? (this.objects.get(branch)?.kind === 'commit' ? branch : undefined);
     if (!head) return new Map();
     const commit = this.objects.get(head);
     if (commit?.kind !== 'commit') throw new Error(`fake repo: ${head} is not a commit`);
@@ -112,6 +119,22 @@ class FakeRepo {
     this.commitTree(branch, files, `remove ${path}`);
   }
 
+  /** The whole repository as JSON (fixtures recorded with one build, replayed in another). */
+  dump(): string {
+    const objects = [...this.objects].map(([sha, o]) => [sha, o.kind === 'blob' ? { kind: 'blob', b64: base64FromBytes(o.bytes) } : o]);
+    return JSON.stringify({ objects, refs: [...this.refs], counter: this.counter });
+  }
+
+  load(json: string): void {
+    const parsed = JSON.parse(json) as { objects: Array<[string, Obj | { kind: 'blob'; b64: string }]>; refs: Array<[string, string]>; counter: number };
+    this.reset();
+    for (const [sha, o] of parsed.objects) {
+      this.objects.set(sha, o.kind === 'blob' && 'b64' in o ? { kind: 'blob', bytes: bytesFromBase64(o.b64) } : o as Obj);
+    }
+    for (const [ref, sha] of parsed.refs) this.refs.set(ref, sha);
+    this.counter = parsed.counter;
+  }
+
   listPaths(branch = DEFAULT_BRANCH): string[] {
     return [...this.headTree(branch).keys()].sort();
   }
@@ -171,6 +194,20 @@ class FakeRepo {
       return { treeSha: commit.tree, parents: commit.parents };
     },
     getDefaultBranch: async () => DEFAULT_BRANCH,
+    getHistoryEnds: async (_pat: string, _repo: string, branch: string) => {
+      let sha = this.refs.get(branch);
+      if (!sha) return null;
+      let commits = 0;
+      let root = sha;
+      while (sha) {
+        const commit = this.objects.get(sha);
+        if (commit?.kind !== 'commit') break;
+        commits++;
+        root = sha;
+        sha = commit.parents[0];
+      }
+      return { commits, root };
+    },
     getTree: async (_pat: string, _repo: string, treeSha: string) => {
       const tree = this.objects.get(treeSha);
       if (tree?.kind !== 'tree') throw new Error('GitHub API error (getTree): 404');

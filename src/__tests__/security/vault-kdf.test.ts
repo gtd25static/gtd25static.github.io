@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import { ctx } from '../../crypto/envelope';
 vi.setConfig({ testTimeout: 20_000 });
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
@@ -70,7 +71,7 @@ describe('vault KDF (Argon2id)', () => {
       passSalt,
       // no `kdf` field -> treated as legacy PBKDF2
       verifier: await createVerifier(dek),
-      secrets: await encryptBlob(dek, JSON.stringify({})),
+      secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
       idleTimeoutMinutes: 15,
       migrationState: 'done',
     });

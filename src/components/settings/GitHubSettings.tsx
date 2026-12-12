@@ -8,7 +8,7 @@ import { confirmDialog } from '../ui/ConfirmDialog';
 import { testConnection, tokenReach, tokenReachWarning } from '../../sync/github-api';
 import { syncNow, forcePush, forcePull, contentReplacedByLinking, ensureEncryptionKey, forgetRepositorySyncState } from '../../sync/sync-engine';
 import { withSyncLock } from '../../sync/sync-lock';
-import { deriveKey, cacheEncryptionKey, generateSalt, hasEncryptionKey } from '../../sync/crypto';
+import { deriveKey, cacheEncryptionKey, generateSyncSalt, hasEncryptionKey } from '../../sync/crypto';
 import {
   rotateSyncKey, hasUnfinishedRotation, discardUnfinishedRotation, type RotationProgress, type RotationResult,
 } from '../../sync/key-rotation';
@@ -148,7 +148,7 @@ export function GitHubSettings() {
     if (passwordChanged && newPassword) {
       if (!wasSyncEnabled) {
         // First-time setup: the first sync publishes this salt with the snapshot.
-        const salt = generateSalt();
+        const salt = generateSyncSalt();
         const key = await deriveKey(newPassword, salt);
         cacheEncryptionKey(key, salt);
       }

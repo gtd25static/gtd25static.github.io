@@ -13,7 +13,11 @@ import {
   decryptChangeEntries,
   createVerifier,
   checkVerifier,
+  encryptLegacyBlob,
 } from '../../sync/crypto';
+import { ctx } from '../../crypto/envelope';
+
+const T = ctx('local-backup', 'test');
 import type { SyncData, ChangeEntry } from '../../db/models';
 
 // Use low iterations for fast tests
@@ -29,36 +33,36 @@ beforeAll(async () => {
 describe('encryptBlob / decryptBlob', () => {
   it('roundtrips a string', async () => {
     const original = 'Hello, World!';
-    const encrypted = await encryptBlob(testKey, original);
-    const decrypted = await decryptBlob(testKey, encrypted);
+    const encrypted = await encryptBlob(testKey, original, T);
+    const decrypted = await decryptBlob(testKey, encrypted, T);
     expect(decrypted).toBe(original);
   });
 
   it('roundtrips empty string', async () => {
-    const encrypted = await encryptBlob(testKey, '');
-    const decrypted = await decryptBlob(testKey, encrypted);
+    const encrypted = await encryptBlob(testKey, '', T);
+    const decrypted = await decryptBlob(testKey, encrypted, T);
     expect(decrypted).toBe('');
   });
 
   it('roundtrips unicode', async () => {
     const original = 'Ångström — 日本語 — 🔒';
-    const encrypted = await encryptBlob(testKey, original);
-    const decrypted = await decryptBlob(testKey, encrypted);
+    const encrypted = await encryptBlob(testKey, original, T);
+    const decrypted = await decryptBlob(testKey, encrypted, T);
     expect(decrypted).toBe(original);
   });
 
   it('produces different ciphertext each call (random IV)', async () => {
     const plaintext = 'same input';
-    const a = await encryptBlob(testKey, plaintext);
-    const b = await encryptBlob(testKey, plaintext);
+    const a = await encryptBlob(testKey, plaintext, T);
+    const b = await encryptBlob(testKey, plaintext, T);
     expect(a).not.toBe(b);
   });
 
   it('throws with wrong key', async () => {
     const wrongSalt = generateSalt();
     const wrongKey = await deriveKey('wrong-password', wrongSalt);
-    const encrypted = await encryptBlob(testKey, 'secret');
-    await expect(decryptBlob(wrongKey, encrypted)).rejects.toThrow();
+    const encrypted = await encryptBlob(testKey, 'secret', T);
+    await expect(decryptBlob(wrongKey, encrypted, T)).rejects.toThrow();
   });
 });
 
@@ -368,14 +372,14 @@ describe('createVerifier / checkVerifier', () => {
 describe('encryptBytes / decryptBytes (binary)', () => {
   it('roundtrips a small buffer', async () => {
     const bytes = new Uint8Array([0, 1, 2, 250, 251, 255]);
-    const enc = await encryptBytes(testKey, bytes);
-    const dec = await decryptBytes(testKey, enc);
+    const enc = await encryptBytes(testKey, bytes, T);
+    const dec = await decryptBytes(testKey, enc, T);
     expect(Array.from(dec)).toEqual(Array.from(bytes));
   });
 
   it('prepends a 12-byte IV (ciphertext differs from plaintext)', async () => {
     const bytes = new Uint8Array(64).fill(7);
-    const enc = await encryptBytes(testKey, bytes);
+    const enc = await encryptBytes(testKey, bytes, T);
     // IV(12) + ciphertext(>= plaintext + 16 GCM tag)
     expect(enc.length).toBeGreaterThan(bytes.length + 12);
     expect(Array.from(enc.slice(12, 12 + bytes.length))).not.toEqual(Array.from(bytes));
@@ -384,8 +388,8 @@ describe('encryptBytes / decryptBytes (binary)', () => {
   it('roundtrips a multi-megabyte buffer', async () => {
     const bytes = new Uint8Array(3 * 1024 * 1024);
     for (let i = 0; i < bytes.length; i += 4096) bytes[i] = i & 0xff;
-    const enc = await encryptBytes(testKey, bytes);
-    const dec = await decryptBytes(testKey, enc);
+    const enc = await encryptBytes(testKey, bytes, T);
+    const dec = await decryptBytes(testKey, enc, T);
     expect(dec.length).toBe(bytes.length);
     expect(dec[0]).toBe(bytes[0]);
     expect(dec[4096]).toBe(bytes[4096]);
@@ -394,8 +398,8 @@ describe('encryptBytes / decryptBytes (binary)', () => {
 
   it('fails to decrypt with the wrong key', async () => {
     const wrongKey = await deriveKey('nope', generateSalt());
-    const enc = await encryptBytes(testKey, new Uint8Array([1, 2, 3]));
-    await expect(decryptBytes(wrongKey, enc)).rejects.toThrow();
+    const enc = await encryptBytes(testKey, new Uint8Array([1, 2, 3]), T);
+    await expect(decryptBytes(wrongKey, enc, T)).rejects.toThrow();
   });
 });
 
@@ -480,7 +484,7 @@ describe('encryptEntity AAD record binding (ACR-005)', () => {
 
   it('still decrypts a legacy blob written without AAD (backward compatible)', async () => {
     // Simulate a pre-AAD blob: the sensitive payload encrypted with no additionalData.
-    const legacyBlob = await encryptBlob(testKey, JSON.stringify({ title: 'legacy' }));
+    const legacyBlob = await encryptLegacyBlob(testKey, JSON.stringify({ title: 'legacy' }));
     const row = { id: 'task-L', listId: 'l1', _enc: legacyBlob };
     const out = await decryptEntity(testKey, row, 'task');
     expect(out.title).toBe('legacy');

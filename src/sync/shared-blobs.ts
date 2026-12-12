@@ -23,7 +23,8 @@ import {
   getRef, createRef, updateRef, getCommit, getTree, createTree, createCommit, createBlobBase64,
   type GitTreeEntry,
 } from './github-api';
-import { encryptBytes, decryptBytes, getCachedEncryptionKey } from './crypto';
+import { encryptBytes, decryptBytes, decryptLegacyBytes, getCachedEncryptionKey } from './crypto';
+import { ctx, isEnvelopeBytes } from '../crypto/envelope';
 import { getActiveAtRestKey } from '../db/vault-middleware';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
 import { recordError } from '../lib/diagnostics';
@@ -166,7 +167,7 @@ export async function sealSharedBlob(key: CryptoKey, plaintext: Uint8Array, blob
   const framed = new Uint8Array(paddedLength(plaintext.length));
   new DataView(framed.buffer).setUint32(0, plaintext.length);
   framed.set(plaintext, LENGTH_PREFIX_BYTES);
-  return encryptBytes(key, framed, blobAadV2(blobId));
+  return encryptBytes(key, framed, ctx('shared-blob', blobId), blobAadV2(blobId));
 }
 
 /**
@@ -177,10 +178,20 @@ export async function sealSharedBlob(key: CryptoKey, plaintext: Uint8Array, blob
  */
 export async function decryptSharedBlob(key: CryptoKey, bytes: Uint8Array, blobId: string): Promise<Uint8Array> {
   let framed: Uint8Array | null = null;
-  try {
-    framed = await decryptBytes(key, bytes, blobAadV2(blobId));
-  } catch {
-    // Not a padded file: try the older formats below.
+  if (isEnvelopeBytes(bytes)) {
+    // v2: always framed and padded, bound to its id; a failure here is final
+    // unless the bytes are a legacy file whose random IV began with the magic.
+    try {
+      framed = await decryptBytes(key, bytes, ctx('shared-blob', blobId), blobAadV2(blobId));
+    } catch {
+      // Not openable as v2 (nor as a padded legacy file): the older formats below.
+    }
+  } else {
+    try {
+      framed = await decryptLegacyBytes(key, bytes, blobAadV2(blobId));
+    } catch {
+      // Not a padded file: try the older formats below.
+    }
   }
   if (framed) {
     const length = framed.length >= LENGTH_PREFIX_BYTES
@@ -190,9 +201,9 @@ export async function decryptSharedBlob(key: CryptoKey, bytes: Uint8Array, blobI
     return framed.slice(LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + length);
   }
   try {
-    return await decryptBytes(key, bytes, blobAad(blobId));
+    return await decryptLegacyBytes(key, bytes, blobAad(blobId));
   } catch {
-    return decryptBytes(key, bytes);
+    return decryptLegacyBytes(key, bytes);
   }
 }
 
@@ -208,7 +219,7 @@ export async function cacheBlobLocal(blobId: string, plaintext: Uint8Array): Pro
   // bytes here in plaintext. Skipping only loses the cache — the caller already
   // has its plaintext in memory, and the next unlock re-downloads.
   if (!dek && isParanoidFlagSet()) return;
-  const data = dek ? await encryptBytes(dek, plaintext) : plaintext;
+  const data = dek ? await encryptBytes(dek, plaintext, ctx('blob-cache', blobId)) : plaintext;
   await db.sharedBlobs.put({ id: blobId, data, cachedAt: Date.now() });
 }
 
@@ -223,7 +234,7 @@ async function readBlobLocal(blobId: string): Promise<Uint8Array | null> {
   if (!dek && isParanoidFlagSet()) return null;
   if (!dek) return row.data;
   try {
-    return await decryptBytes(dek, row.data);
+    return await decryptBytes(dek, row.data, ctx('blob-cache', blobId));
   } catch (err) {
     // Not under this key (a corrupt or stale entry): a miss, so the file is
     // downloaded again, rather than an error every time it is opened.

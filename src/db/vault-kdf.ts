@@ -5,11 +5,10 @@
 // vaults: a vault wrapped with the legacy PBKDF2 still unlocks, and is re-wrapped
 // to Argon2id on the next successful unlock.
 //
-// NOTE: this is the *vault* KEK only (device-local). The *sync* encryption key
-// stays PBKDF2 (src/sync/crypto.ts) — it is shared across devices and must remain
-// wire-compatible.
+// NOTE: this is the *vault* KEK only (device-local). The *sync* key's derivation
+// is named by its salt (src/crypto/keys.ts): legacy PBKDF2, or the Argon2id keyring.
 
-import { argon2id } from 'hash-wasm';
+import { argon2idBytes } from '../crypto/argon2';
 import { deriveKey as pbkdf2DeriveKey } from '../sync/crypto';
 
 export type KdfParams =
@@ -44,14 +43,14 @@ export async function deriveVaultKek(
   if (kdf.algo === 'pbkdf2') {
     return pbkdf2DeriveKey(passphrase, saltBase64);
   }
-  const raw = await argon2id({
+  // In a worker when the platform allows it: the page keeps painting meanwhile.
+  const raw = await argon2idBytes({
     password: passphrase,
     salt: base64ToBytes(saltBase64),
     parallelism: kdf.parallelism,
     iterations: kdf.iterations,
-    memorySize: kdf.memKiB, // hash-wasm takes KiB
+    memKiB: kdf.memKiB,
     hashLength: 32,
-    outputType: 'binary',
   });
   try {
     return await crypto.subtle.importKey('raw', raw as BufferSource, 'AES-GCM', false, ['encrypt', 'decrypt']);

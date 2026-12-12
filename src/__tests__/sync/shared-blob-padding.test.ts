@@ -4,7 +4,7 @@ vi.mock('../../sync/github-api', async () => (await import('../helpers/fake-repo
 
 import { resetSyncState, setupSyncCredentials } from '../helpers/sync-helpers';
 import { fakeRepo } from '../helpers/fake-repo';
-import { deriveKey, generateSalt, cacheEncryptionKey, encryptBytes, decryptBytes } from '../../sync/crypto';
+import { deriveKey, generateSalt, cacheEncryptionKey, encryptLegacyBytes, decryptLegacyBytes } from '../../sync/crypto';
 import {
   paddedLength, sealSharedBlob, decryptSharedBlob, blobAad, uploadSharedBlob, blobPath, BLOB_BRANCH,
   sharedBlobDownloadTimeoutMs,
@@ -57,14 +57,14 @@ describe('sealSharedBlob / decryptSharedBlob', () => {
 
   it('still opens files written before padding (bound, and before that unbound)', async () => {
     const plain = bytes(100);
-    expect(await decryptSharedBlob(key, await encryptBytes(key, plain, blobAad('id1')), 'id1')).toEqual(plain);
-    expect(await decryptSharedBlob(key, await encryptBytes(key, plain), 'id1')).toEqual(plain);
+    expect(await decryptSharedBlob(key, await encryptLegacyBytes(key, plain, blobAad('id1')), 'id1')).toEqual(plain);
+    expect(await decryptSharedBlob(key, await encryptLegacyBytes(key, plain), 'id1')).toEqual(plain);
   });
 
   it('does not open as an unpadded file, so an older version fails cleanly instead of showing padding', async () => {
     const sealed = await sealSharedBlob(key, bytes(100), 'id1');
-    await expect(decryptBytes(key, sealed, blobAad('id1'))).rejects.toBeTruthy();
-    await expect(decryptBytes(key, sealed)).rejects.toBeTruthy();
+    await expect(decryptLegacyBytes(key, sealed, blobAad('id1'))).rejects.toBeTruthy();
+    await expect(decryptLegacyBytes(key, sealed)).rejects.toBeTruthy();
   });
 
   it('stays bound to its id', async () => {
@@ -75,7 +75,7 @@ describe('sealSharedBlob / decryptSharedBlob', () => {
   it('rejects a frame whose length runs past its end', async () => {
     const framed = new Uint8Array(4096);
     new DataView(framed.buffer).setUint32(0, 5000);
-    const forged = await encryptBytes(key, framed, new TextEncoder().encode('sharedBlob:v2:id1'));
+    const forged = await encryptLegacyBytes(key, framed, new TextEncoder().encode('sharedBlob:v2:id1'));
     await expect(decryptSharedBlob(key, forged, 'id1')).rejects.toThrow();
   });
 });

@@ -13,7 +13,8 @@
 // additional data) still open from any slot; vault.ts rewrites each one bound
 // the next time it holds the KEK that opens it.
 
-import { encryptBlob, decryptBlob, encryptBytes, decryptBytes } from '../sync/crypto';
+import { decryptBlob, encryptBytes, encryptLegacyBytes, decryptLegacyBytes, writesLegacy } from '../sync/crypto';
+import { ctx, isEnvelopeText, sealBytes, openBytes, envelopeBytesToText, textToEnvelopeBytes } from '../crypto/envelope';
 
 /** Where a wrap lives; each slot has its own binding. */
 export type WrapSlot = 'slot1' | 'slot2' | 'ruk' | 'ruk-next' | `prf:${string}`;
@@ -60,7 +61,12 @@ function importDekBytes(raw: Uint8Array): Promise<CryptoKey> {
 
 /** True for a wrap written before slot binding existed (opens from any slot). */
 export function isLegacyWrap(wrapped: string): boolean {
-  return base64ToBytes(wrapped).length === LEGACY_WRAP_BYTES;
+  return !isEnvelopeText(wrapped) && base64ToBytes(wrapped).length === LEGACY_WRAP_BYTES;
+}
+
+/** True for any wrap not yet in the v2 envelope (rewritten whenever its KEK is at hand). */
+export function isPreEnvelopeWrap(wrapped: string): boolean {
+  return !isEnvelopeText(wrapped);
 }
 
 /**
@@ -69,10 +75,12 @@ export function isLegacyWrap(wrapped: string): boolean {
  * to seed the vaults of older builds).
  */
 export async function wrapDek(kek: CryptoKey, dek: CryptoKey, slot?: WrapSlot): Promise<string> {
-  if (!slot) return encryptBlob(kek, await exportDekRaw(dek));
+  if (!slot) return bytesToBase64(await encryptLegacyBytes(kek, new TextEncoder().encode(await exportDekRaw(dek))));
   const raw = new Uint8Array(await crypto.subtle.exportKey('raw', dek));
   try {
-    return bytesToBase64(await encryptBytes(kek, raw, slotAad(slot)));
+    // v2: a text envelope bound to the slot. Legacy: base64(iv ‖ ct), the slot as AAD.
+    if (!writesLegacy(kek)) return envelopeBytesToText(await sealBytes(kek, raw, ctx('wrap', slot)));
+    return bytesToBase64(await encryptBytes(kek, raw, ctx('wrap', slot), slotAad(slot)));
   } finally {
     raw.fill(0);
   }
@@ -84,10 +92,19 @@ export async function wrapDek(kek: CryptoKey, dek: CryptoKey, slot?: WrapSlot): 
  * wrap opens from any slot.
  */
 export async function unwrapDek(kek: CryptoKey, wrapped: string, slot?: WrapSlot): Promise<CryptoKey> {
+  if (isEnvelopeText(wrapped)) {
+    if (!slot) throw new Error('A bound wrap needs its slot to open');
+    const raw = await openBytes(kek, textToEnvelopeBytes(wrapped), ctx('wrap', slot));
+    try {
+      return await importDekBytes(raw);
+    } finally {
+      raw.fill(0);
+    }
+  }
   const bytes = base64ToBytes(wrapped);
-  if (bytes.length === LEGACY_WRAP_BYTES) return importDekRaw(await decryptBlob(kek, wrapped));
+  if (bytes.length === LEGACY_WRAP_BYTES) return importDekRaw(await decryptBlob(kek, wrapped, ctx('wrap')));
   if (!slot) throw new Error('A bound wrap needs its slot to open');
-  const raw = await decryptBytes(kek, bytes, slotAad(slot));
+  const raw = await decryptLegacyBytes(kek, bytes, slotAad(slot));
   try {
     return await importDekBytes(raw);
   } finally {

@@ -13,7 +13,8 @@ import {
   eciesEncryptTo, eciesDecrypt, signPayload, verifyPayload, verificationCode,
   b64encode, b64decode, type EciesBlob,
 } from './remote-unlock-crypto';
-import { encryptBlob, decryptBlob } from './crypto';
+import { encryptBlob, decryptBlob, markLegacyWriteKey } from './crypto';
+import { ctx } from '../crypto/envelope';
 import { importKekFromBytes } from '../db/vault-crypto';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
 import { wrapDekWithRuk, stageNextRuk, promoteNextRuk, getStagedRukRaw, unlockWithRemoteKey, clearRemoteUnlock, getVaultSecrets, getRukRaw, isRemoteUnlockEnrolled, isUnlocked, setRemoteApprovers } from '../db/vault';
@@ -130,7 +131,7 @@ async function sealedWireEntry(
 ): Promise<RegistryEntry> {
   const body = JSON.stringify({ n: e.name, p: e.paranoid });
   const plaintext = body + ' '.repeat((SEAL_PAD - (te0.encode(body).length % SEAL_PAD)) % SEAL_PAD);
-  const sealed = await encryptBlob(await deriveRegistrySealKey(macKey), plaintext, sealAad(e.deviceId));
+  const sealed = await encryptBlob(await deriveRegistrySealKey(macKey), plaintext, ctx('registry-seal', e.deviceId), sealAad(e.deviceId));
   const wire = { deviceId: e.deviceId, name: SEALED_PREFIX + sealed, ecdhPub: e.ecdhPub, ecdsaPub: e.ecdsaPub, paranoid: false, updatedAt: e.updatedAt };
   return { ...wire, mac: await registryMac(macKey, registryEntryBytes(wire)) };
 }
@@ -139,7 +140,7 @@ async function sealedWireEntry(
 async function openEntry(e: RegistryEntry, macKey: CryptoKey): Promise<RegistryEntry | null> {
   if (!isSealedEntry(e)) return e; // written before sealing
   try {
-    const body = JSON.parse(await decryptBlob(await deriveRegistrySealKey(macKey), e.name.slice(SEALED_PREFIX.length), sealAad(e.deviceId))) as { n?: unknown; p?: unknown };
+    const body = JSON.parse(await decryptBlob(await deriveRegistrySealKey(macKey), e.name.slice(SEALED_PREFIX.length), ctx('registry-seal', e.deviceId), sealAad(e.deviceId))) as { n?: unknown; p?: unknown };
     if (typeof body.n !== 'string' || typeof body.p !== 'boolean') return null;
     return { ...e, name: body.n, paranoid: body.p };
   } catch {
@@ -1264,7 +1265,7 @@ export async function pollRemoteUnlock(pat: string, repo: string, deviceId: stri
   let ruk: Uint8Array;
   try {
     const sessionKey = await importKekFromBytes(pendingUnlock.k);
-    ruk = b64decode(await decryptBlob(sessionKey, resp.respBlob));
+    ruk = b64decode(await decryptBlob(sessionKey, resp.respBlob, ctx('unlock-response', `${pendingUnlock.nonce}|${pendingUnlock.requestDigest}`)));
   } catch {
     return retry;
   }
@@ -1411,7 +1412,10 @@ export async function approveRemoteUnlock(pat: string, repo: string, fromDeviceI
   const k = await eciesDecrypt(identity.ecdhPriv, req.kForApprover[myId]);
   try {
     const sessionKey = await importKekFromBytes(k);
-    const respBlob = await encryptBlob(sessionKey, entry.ruk); // entry.ruk is base64; recovered as base64 on the other end
+    // The requester may run a build without envelopes: answered in the format
+    // every build reads. (The HPKE protocol version replaces this.)
+    markLegacyWriteKey(sessionKey);
+    const respBlob = await encryptBlob(sessionKey, entry.ruk, ctx('unlock-response', `${req.nonce}|${expectedDigest}`)); // entry.ruk is base64; recovered as base64 on the other end
     const ts = Date.now();
     const sig = await signPayload(identity.ecdsaPriv, responseBytes({ forNonce: req.nonce, fromApproverDeviceId: myId, ts, respBlob, requestDigest: expectedDigest }));
     const resp: UnlockResponse = { forNonce: req.nonce, fromApproverDeviceId: myId, ts, respBlob, requestDigest: expectedDigest, sig };

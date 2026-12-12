@@ -2,6 +2,7 @@ import { db } from './index';
 import type { Vault } from './models';
 import { generateDek, wrapDek, generateGarbageSlot } from './vault-crypto';
 import { createVerifier, encryptBlob, encryptBytes } from '../sync/crypto';
+import { ctx } from '../crypto/envelope';
 import { clearDeviceIdCache } from '../sync/change-log';
 import { CONTENT_TABLES, readContentRows, encryptContentRows } from './vault-content';
 import { placeholderRow, placeholderBlobBytes, createPlaceholderContext } from '../lib/placeholder-content';
@@ -93,7 +94,7 @@ export async function reinitVaultWithPlaceholders(vault: Vault, realDek: CryptoK
   // encrypted under the new DEK like every Paranoid cache entry. In plaintext
   // they could not be opened (every read decrypts) and marked this swap on disk.
   const placeholderBlobs = await Promise.all(
-    blobs.map(async (b) => ({ ...b, data: await encryptBytes(newDek, placeholderBlobBytes(b.id, placeholders.vocab)) })),
+    blobs.map(async (b) => ({ ...b, data: await encryptBytes(newDek, placeholderBlobBytes(b.id, placeholders.vocab), ctx('blob-cache', b.id)) })),
   );
 
   // 3. Build the re-keyed vault row (slot 1 = new DEK under the duress KEK; slot
@@ -106,8 +107,8 @@ export async function reinitVaultWithPlaceholders(vault: Vault, realDek: CryptoK
     passSalt: vault.passSalt,
     kdf: vault.kdf,
     prfSalt: vault.prfSalt,
-    verifier: await createVerifier(newDek),
-    secrets: await encryptBlob(newDek, JSON.stringify({})),
+    verifier: await createVerifier(newDek, 'vault'),
+    secrets: await encryptBlob(newDek, JSON.stringify({}), ctx('vault-secrets')),
     idleTimeoutMinutes: vault.idleTimeoutMinutes,
     // Default rather than undefined: a decoy vault that inherits "never
     // configured" gets armed on its next unlock, and the one-time "this vault

@@ -45,7 +45,7 @@ import {
   createBlobBase64, updateRef, getDefaultBranch, type GitTreeEntry,
 } from './github-api';
 import {
-  deriveKey, generateSalt, createVerifier, checkVerifier,
+  deriveKey, generateSyncSalt, createVerifier, checkVerifier,
   cacheEncryptionKey, getCachedEncryptionKey, getCachedSalt,
 } from './crypto';
 import { syncNow, forcePushHoldingLock, endSyncSession, rekeyRemoteChangelog, SYNC_LOCK_NAME, SNAPSHOT_FILE, ROTATION_MARKER_FILE } from './sync-engine';
@@ -201,7 +201,7 @@ async function rotateHoldingLock(
   // Settings banner (and its "Forget it") shows it, whatever password is typed.
   if (remotePin && localPin?.newSalt !== remotePin.newSalt) await db.syncMeta.update('sync-meta', { keyRotation: remotePin });
   const pin = remotePin ?? localPin;
-  const newSalt = pin?.newSalt ?? generateSalt();
+  const newSalt = pin?.newSalt ?? generateSyncSalt();
   const newKey = await deriveKey(newPassword, newSalt);
   if (pin) {
     if (!(await checkVerifier(newKey, pin.newVerifier))) {

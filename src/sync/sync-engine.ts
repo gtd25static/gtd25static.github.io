@@ -23,7 +23,7 @@ import { maybeCompactBlobBranch, compactBlobBranch, withBlobBranchLock } from '.
 import { maybeSquashDefaultBranch } from './history-compaction';
 import {
   deriveKey,
-  generateSalt,
+  generateSyncSalt,
   encryptSyncData,
   decryptSyncData,
   encryptChangeEntries,
@@ -1105,7 +1105,7 @@ async function resolveEncryptionKey(
   // it its Shared Folder files and remote backups.
   const meta = await db.syncMeta.get('sync-meta');
   const knownSalt = meta?.encryptedRepo && meta.encryptedRepo === local?.githubRepo ? meta.encryptedSalt : undefined;
-  const salt = getCachedSalt() ?? knownSalt ?? generateSalt();
+  const salt = getCachedSalt() ?? knownSalt ?? generateSyncSalt();
   const key = await deriveKey(localPassword, salt);
   cacheEncryptionKey(key, salt);
   return key;

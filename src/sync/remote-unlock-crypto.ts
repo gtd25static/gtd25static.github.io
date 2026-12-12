@@ -10,6 +10,9 @@
 // syncPassword (which a PAT-only attacker does not have) so identity keys cannot
 // be injected or substituted.
 
+import { deriveSyncKeyring, isKeyringSalt, keyringOf } from '../crypto/keys';
+import { markLegacyWriteKey } from './crypto';
+
 // --- base64 helpers (mirror src/db/vault-crypto.ts) ---
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = '';
@@ -128,6 +131,9 @@ export async function eciesDecrypt(recipientEcdhPrivJwk: JsonWebKey, blob: Ecies
 const PBKDF2_ITERATIONS = 600_000;
 
 export async function deriveRegistryMacKey(syncPassword: string, saltBase64: string): Promise<CryptoKey> {
+  // A v2 salt: the registry key is a sibling of the content key, from the same
+  // Argon2id derivation (crypto/keys.ts) — no second password-based derivation.
+  if (isKeyringSalt(saltBase64)) return (await deriveSyncKeyring(syncPassword, saltBase64)).registryMac;
   const keyMaterial = await crypto.subtle.importKey('raw', utf8.encode(syncPassword), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     { name: 'PBKDF2', salt: base64ToBytes(saltBase64) as BufferSource, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
@@ -158,8 +164,14 @@ export async function verifyRegistryMac(macKey: CryptoKey, macBase64: string, me
  * The label holds no '|', so it never collides with an entry or tombstone MAC message.
  */
 export async function deriveRegistrySealKey(macKey: CryptoKey): Promise<CryptoKey> {
+  // From a v2 keyring: its own HKDF subkey. Legacy (PBKDF2 registry key): the
+  // one-block expansion every older build computes, writing the legacy format.
+  const ring = keyringOf(macKey);
+  if (ring) return ring.registrySeal;
   const okm = await crypto.subtle.sign('HMAC', macKey, utf8.encode('gtd25-registry-seal-v1\u0001') as BufferSource);
-  return crypto.subtle.importKey('raw', okm, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  const key = await crypto.subtle.importKey('raw', okm, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  markLegacyWriteKey(key);
+  return key;
 }
 
 // --- Verification code & fingerprint (human cross-checks) ---

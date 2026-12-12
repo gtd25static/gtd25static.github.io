@@ -57,6 +57,7 @@ vi.mock('../../sync/crypto', () => ({
   deriveKey: vi.fn(async () => ({})),
   cacheEncryptionKey: vi.fn(),
   generateSalt: vi.fn(() => 'salt'),
+  generateSyncSalt: vi.fn(() => 'salt'),
   hasEncryptionKey: () => h.hasEncryptionKey(),
 }));
 vi.mock('../../db/vault', async () => ({

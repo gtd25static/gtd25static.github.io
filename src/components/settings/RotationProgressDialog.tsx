@@ -28,9 +28,16 @@ const KEEP_AWAKE_MS = 15_000;
  *    dialog, and a manual lock or lock-when-hidden still lock as usual — as
  *    does the idle lock once the device has slept past its window (db/vault).
  */
-export function RotationProgressDialog({ progress }: { progress: RotationProgress | null }) {
+export function RotationProgressDialog({ progress, title, intro, device }: {
+  progress: RotationProgress | null;
+  /** Overrides for the automatic move to the current encryption format (CryptoMigrationDialog). */
+  title?: string;
+  intro?: string;
+  /** A device-only re-encryption: a count instead of the repository steps. */
+  device?: { done: number; total: number };
+}) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const running = progress !== null;
+  const running = progress !== null || device !== undefined;
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -52,8 +59,13 @@ export function RotationProgressDialog({ progress }: { progress: RotationProgres
     };
   }, [running]);
 
-  if (!progress) return null;
-  const current = STEPS.findIndex((s) => s.phase === progress.phase);
+  if (!progress && !device) return null;
+  const current = progress ? STEPS.findIndex((s) => s.phase === progress.phase) : -1;
+  // The bar: whole steps done, plus the share of the files step under way.
+  const fraction = device
+    ? (device.total > 0 ? device.done / device.total : 0)
+    : (current + (progress?.phase === 'files' && progress.total ? (progress.done ?? 0) / progress.total : 0)) / STEPS.length;
+  const percent = Math.max(2, Math.min(100, Math.round(fraction * 100)));
 
   return (
     <dialog
@@ -63,17 +75,24 @@ export function RotationProgressDialog({ progress }: { progress: RotationProgres
       className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl backdrop:bg-black/60 dark:bg-zinc-900"
     >
       <h2 id="rotation-progress-title" className="text-lg font-medium text-zinc-900 dark:text-zinc-100">
-        Changing the sync password
+        {title ?? 'Changing the sync password'}
       </h2>
       <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
-        Keep this window open, and don't lock the app, switch apps or turn the device off until this
-        finishes — usually under a minute. Everything in your sync repository is being re-encrypted with
-        the new password.
+        {intro ?? "Keep this window open, and don't lock the app, switch apps or turn the device off until this finishes — usually under a minute. Everything in your sync repository is being re-encrypted with the new password."}
       </p>
-      <ol className="mt-4 space-y-2" role="list">
+      <div
+        className="mt-4 h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700"
+        role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-label="Progress"
+      >
+        <div className="h-full rounded-full bg-accent-500 transition-[width] duration-300" style={{ width: `${percent}%` }} />
+      </div>
+      {device && (
+        <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">{Math.min(device.done, device.total)} of {device.total} items</p>
+      )}
+      {progress && <ol className="mt-4 space-y-2" role="list">
         {STEPS.map((step, i) => {
           const state = i < current ? 'done' : i === current ? 'current' : 'pending';
-          const count = state === 'current' && step.phase === 'files' && progress.total
+          const count = state === 'current' && step.phase === 'files' && progress?.total
             ? ` ${Math.min((progress.done ?? 0) + 1, progress.total)}/${progress.total}`
             : '';
           return (
@@ -95,7 +114,7 @@ export function RotationProgressDialog({ progress }: { progress: RotationProgres
             </li>
           );
         })}
-      </ol>
+      </ol>}
     </dialog>
   );
 }

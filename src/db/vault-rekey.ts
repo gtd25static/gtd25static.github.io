@@ -15,6 +15,7 @@ import type { KdfParams } from './vault-kdf';
 import type { VaultSecrets } from './vault';
 import { generateDek, wrapDek, generateGarbageSlot } from './vault-crypto';
 import { createVerifier, encryptBlob, generateSalt } from '../sync/crypto';
+import { ctx } from '../crypto/envelope';
 import { encryptRow, type Row } from './vault-middleware';
 import { CONTENT_TABLES, readContentRows, encryptContentRows } from './vault-content';
 
@@ -82,7 +83,7 @@ export async function rekeyVaultContent(input: RekeyInput): Promise<{ newDek: Cr
     ? {
         remoteUnlock: {
           approvers: vault.remoteUnlock.approvers,
-          seal: await encryptBlob(newDek, JSON.stringify(vault.remoteUnlock.approvers)),
+          seal: await encryptBlob(newDek, JSON.stringify(vault.remoteUnlock.approvers), ctx('approvers')),
         },
       }
     : {};
@@ -93,8 +94,8 @@ export async function rekeyVaultContent(input: RekeyInput): Promise<{ newDek: Cr
     passSalt: newSalt,
     kdf,
     prfSalt: generateSalt(),
-    verifier: await createVerifier(newDek),
-    secrets: await encryptBlob(newDek, JSON.stringify(secrets ?? {})),
+    verifier: await createVerifier(newDek, 'vault'),
+    secrets: await encryptBlob(newDek, JSON.stringify(secrets ?? {}), ctx('vault-secrets')),
     idleTimeoutMinutes: vault.idleTimeoutMinutes,
     maxUnlockAttempts: vault.maxUnlockAttempts,
     failedUnlockAttempts: 0,

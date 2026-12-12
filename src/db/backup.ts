@@ -2,6 +2,7 @@ import { db } from './index';
 import { isParanoidFlagSet } from './paranoid-flag';
 import { getActiveAtRestKey } from './vault-middleware';
 import { encryptBlob, decryptBlob } from '../sync/crypto';
+import { ctx } from '../crypto/envelope';
 import { recordError } from '../lib/diagnostics';
 import type { ImportData } from './export-import';
 import type { LocalBackup } from './models';
@@ -77,7 +78,7 @@ async function newestCopyHolds(payload: BackupPayload, key: CryptoKey | null): P
   if (!newest) return false;
   try {
     const body: Partial<BackupPayload> = newest.encrypted
-      ? (key ? JSON.parse(await decryptBlob(key, newest.encrypted)) : {})
+      ? (key ? JSON.parse(await decryptBlob(key, newest.encrypted, ctx('local-backup', newest.id))) : {})
       : newest;
     const pick = (b: Partial<BackupPayload>) => JSON.stringify([
       b.taskLists, b.tasks, b.subtasks, b.mindmapFolders, b.mindmaps, b.mindmapNodes,
@@ -144,7 +145,7 @@ export async function decryptLocalBackups(): Promise<void> {
   for (const stored of await listBackups()) {
     if (!stored.encrypted) continue;
     try {
-      const payload = JSON.parse(await decryptBlob(key, stored.encrypted)) as BackupPayload;
+      const payload = JSON.parse(await decryptBlob(key, stored.encrypted, ctx('local-backup', stored.id))) as BackupPayload;
       // The reason too: dropped, a held pre-change copy became prunable.
       await db.localBackups.put({ id: stored.id, timestamp: stored.timestamp, reason: stored.reason, ...payload });
     } catch (err) {
@@ -193,7 +194,7 @@ export async function createLocalBackup({ reason = 'change' }: { reason?: Backup
     const timestamp = Date.now();
     const id = `${BACKUP_KEY_PREFIX}${timestamp}`;
     const backup: StoredBackup = key
-      ? { id, timestamp, reason, encrypted: await encryptBlob(key, JSON.stringify(payload)) }
+      ? { id, timestamp, reason, encrypted: await encryptBlob(key, JSON.stringify(payload), ctx('local-backup', id)) }
       : { id, timestamp, reason, ...payload };
 
     await db.localBackups.put(backup);
@@ -237,7 +238,7 @@ export async function readLocalBackup(key: string): Promise<ImportData> {
         : 'This backup was encrypted by Paranoid Mode, which has since been turned off, so it can no longer be opened');
     }
     try {
-      body = JSON.parse(await decryptBlob(atRestKey, stored.encrypted)) as Partial<BackupPayload>;
+      body = JSON.parse(await decryptBlob(atRestKey, stored.encrypted, ctx('local-backup', stored.id))) as Partial<BackupPayload>;
     } catch {
       throw new Error('Backup could not be decrypted (wrong key or corrupted)');
     }

@@ -15,7 +15,7 @@ import { resetSyncState, setupSyncCredentials, makeSharedItem, makeChangeEntry }
 import { fakeRepo } from '../helpers/fake-repo';
 import { rotateSyncKey, hasUnfinishedRotation, discardUnfinishedRotation, ROTATION_MARKER_FILE } from '../../sync/key-rotation';
 import {
-  deriveKey, generateSalt, createVerifier, checkVerifier, encryptBytes, decryptBytes,
+  deriveKey, generateSalt, createVerifier, checkVerifier, encryptLegacyBytes, decryptLegacyBytes,
   encryptSyncData, decryptSyncData, cacheEncryptionKey, getCachedSalt, encryptChangeEntries, decryptChangeEntries,
 } from '../../sync/crypto';
 import { syncNow, endSyncSession, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
@@ -75,9 +75,9 @@ async function seed(opts: { unreadableB2?: boolean } = {}) {
     fakeRepo.writeText(tier, JSON.stringify({ ...JSON.parse(snapshotJson), backedUpAt: 1 }));
   }
   fakeRepo.writeBytes(KEEP_PATH, new TextEncoder().encode('gtd25 shared folder blobs'), BLOB_BRANCH);
-  fakeRepo.writeBytes(blobPath('b1'), await encryptBytes(oldKey, PLAIN.b1), BLOB_BRANCH);
-  fakeRepo.writeBytes(blobPath('b2'), opts.unreadableB2 ? crypto.getRandomValues(new Uint8Array(40)) : await encryptBytes(oldKey, PLAIN.b2), BLOB_BRANCH);
-  fakeRepo.writeBytes(blobPath('b3'), await encryptBytes(oldKey, PLAIN.b3)); // before blobs had a branch
+  fakeRepo.writeBytes(blobPath('b1'), await encryptLegacyBytes(oldKey, PLAIN.b1), BLOB_BRANCH);
+  fakeRepo.writeBytes(blobPath('b2'), opts.unreadableB2 ? crypto.getRandomValues(new Uint8Array(40)) : await encryptLegacyBytes(oldKey, PLAIN.b2), BLOB_BRANCH);
+  fakeRepo.writeBytes(blobPath('b3'), await encryptLegacyBytes(oldKey, PLAIN.b3)); // before blobs had a branch
   expect(await publishOwnRegistryEntry()).toBe(true); // under the old MAC
 }
 
@@ -120,7 +120,7 @@ describe('rotateSyncKey rotates the whole repo', () => {
       expect(await decryptSharedBlob(newKey, bytes!, blobId)).toEqual(plain);
       await expect(decryptSharedBlob(newKey, bytes!, 'other-id')).rejects.toBeTruthy();
       expect(bytes!.length).toBe(paddedLength(plain.length) + 28);
-      await expect(decryptBytes(oldKey, bytes!)).rejects.toBeTruthy();
+      await expect(decryptLegacyBytes(oldKey, bytes!)).rejects.toBeTruthy();
     }
     expect(fakeRepo.historyLength(BLOB_BRANCH)).toBe(1);
     expect(fakeRepo.readBytes(blobPath('b3'))).toBeNull(); // gone from the default branch
@@ -253,7 +253,7 @@ describe('rotateSyncKey refuses before touching anything', () => {
     const snapshotBefore = fakeRepo.readText(SNAPSHOT_FILE);
     await expect(rotateSyncKey(NEW_PW)).rejects.toThrow(/changed while/);
     expect(fakeRepo.readText(SNAPSHOT_FILE)).toBe(snapshotBefore);
-    expect(await decryptBytes(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!)).toEqual(PLAIN.b1);
+    expect(await decryptLegacyBytes(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!)).toEqual(PLAIN.b1);
     expect((await db.localSettings.get('local'))?.encryptionPassword).toBe(OLD_PW);
     expect(getCachedSalt()).toBe(oldSalt);
   });
@@ -279,7 +279,7 @@ describe('rotateSyncKey stops before moving the shared files', () => {
 
     await expect(rotateSyncKey(NEW_PW)).rejects.toThrow(/newer version/);
     expect(fakeRepo.refs.get(BLOB_BRANCH)).toBe(blobBranchBefore);
-    expect(await decryptBytes(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!)).toEqual(PLAIN.b1);
+    expect(await decryptLegacyBytes(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!)).toEqual(PLAIN.b1);
   });
 });
 
@@ -354,7 +354,7 @@ describe('rotateSyncKey resumes', () => {
     const newSalt = generateSalt();
     const newKey = await deriveKey(NEW_PW, newSalt);
     await db.syncMeta.update('sync-meta', { keyRotation: { newSalt, newVerifier: await createVerifier(newKey), startedAt: 1 } });
-    fakeRepo.writeBytes(blobPath('b1'), await encryptBytes(newKey, PLAIN.b1, blobAad('b1')), BLOB_BRANCH);
+    fakeRepo.writeBytes(blobPath('b1'), await encryptLegacyBytes(newKey, PLAIN.b1, blobAad('b1')), BLOB_BRANCH);
 
     await rotateSyncKey(NEW_PW);
     const bytes = fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!;

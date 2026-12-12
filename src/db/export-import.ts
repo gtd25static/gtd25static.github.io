@@ -2,7 +2,9 @@ import { db } from './index';
 import { portableRows } from './portable-rows';
 import type { TaskList, Task, Subtask, Settings, PomodoroSettings, SoundPreset, MindmapFolder, Mindmap, MindmapNode, SharedItem } from './models';
 import type JSZip from 'jszip';
-import { generateSalt, deriveKey, encryptBlob, decryptBlob, createVerifier, checkVerifier } from '../sync/crypto';
+import { generateSyncSalt, deriveKey, encryptBlob, decryptBlob, createVerifier, checkVerifier } from '../sync/crypto';
+import { ctx } from '../crypto/envelope';
+import { isKeyringSalt } from '../crypto/keys';
 import { MAX_MINDMAP_LABEL_LENGTH } from '../lib/constants';
 import { isValidUrl } from '../lib/link-utils';
 import { inflateWithin } from '../lib/zip-limits';
@@ -46,7 +48,8 @@ export interface EncryptedManifest {
   encrypted: true;
   exportVersion: number;
   exportedAt: number;
-  kdf: { name: 'PBKDF2'; hash: 'SHA-256'; iterations: number };
+  // Informational: the salt itself names its derivation (crypto/keys.ts).
+  kdf: { name: 'PBKDF2'; hash: 'SHA-256'; iterations: number } | { name: 'Argon2id' };
   salt: string;
   verifier: string;
   keySource: ExportKeySource;
@@ -149,20 +152,20 @@ async function packageZip(payload: ExportPayload, opts?: ExportOptions): Promise
   if (opts?.encrypt) {
     const { password, keySource } = opts.encrypt;
     if (!password) throw new Error('A password is required to encrypt the backup');
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const key = await deriveKey(password, salt);
     const manifest: EncryptedManifest = {
       format: EXPORT_FORMAT,
       encrypted: true,
       exportVersion: CURRENT_EXPORT_VERSION,
       exportedAt: payload.exportedAt,
-      kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: PBKDF2_ITERATIONS },
+      kdf: isKeyringSalt(salt) ? { name: 'Argon2id' } : { name: 'PBKDF2', hash: 'SHA-256', iterations: PBKDF2_ITERATIONS },
       salt,
-      verifier: await createVerifier(key),
+      verifier: await createVerifier(key, 'export'),
       keySource,
     };
     zip.file('manifest.json', JSON.stringify(manifest, null, 2));
-    zip.file('data.enc', await encryptBlob(key, JSON.stringify(payload)));
+    zip.file('data.enc', await encryptBlob(key, JSON.stringify(payload), ctx('export')));
   } else {
     zip.file('data.json', JSON.stringify(payload, null, 2));
   }
@@ -224,7 +227,7 @@ async function decryptPayload(
   let key: CryptoKey | null = null;
   if (manifest.keySource === 'sync' && opts?.syncPassword) {
     const candidate = await deriveKey(opts.syncPassword, manifest.salt);
-    if (await checkVerifier(candidate, manifest.verifier)) key = candidate;
+    if (await checkVerifier(candidate, manifest.verifier, 'export')) key = candidate;
   }
   if (!key) {
     if (!opts?.getPassword) {
@@ -233,7 +236,7 @@ async function decryptPayload(
     const entered = await opts.getPassword(manifest);
     if (entered == null) throw new Error('Import cancelled');
     const candidate = await deriveKey(entered, manifest.salt);
-    if (!(await checkVerifier(candidate, manifest.verifier))) {
+    if (!(await checkVerifier(candidate, manifest.verifier, 'export'))) {
       throw new Error('Invalid backup: wrong password');
     }
     key = candidate;
@@ -241,7 +244,7 @@ async function decryptPayload(
 
   let decoded: string;
   try {
-    decoded = await decryptBlob(key, cipher);
+    decoded = await decryptBlob(key, cipher, ctx('export'));
   } catch {
     throw new Error('Invalid backup: could not decrypt data');
   }

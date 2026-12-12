@@ -14,6 +14,7 @@ import {
 } from '../sync/crypto';
 import { deriveVaultKek, DEFAULT_ARGON2, LEGACY_KDF, type KdfParams } from './vault-kdf';
 import { generateDek, wrapDek, unwrapDek, importKekFromBytes, generateGarbageSlot, isLegacyWrap } from './vault-crypto';
+import { ctx } from '../crypto/envelope';
 import { setVaultKeyProvider } from './vault-middleware';
 import { encryptAllAtRest, decryptAllAtRest, countUnreadableAtRest, rewriteLegacyAtRestRows } from './vault-migration';
 import { withSyncLock } from '../sync/sync-lock';
@@ -244,7 +245,7 @@ export async function setVaultSecrets(patch: VaultSecrets): Promise<void> {
   if (!currentDek) throw new Error('Unlock the vault before changing credentials');
   currentSecrets = { ...currentSecrets, ...patch };
   await db.vault.update('vault', {
-    secrets: await encryptBlob(currentDek, JSON.stringify(currentSecrets)),
+    secrets: await encryptBlob(currentDek, JSON.stringify(currentSecrets), ctx('vault-secrets')),
   });
 }
 
@@ -320,7 +321,7 @@ export async function enableParanoid(passphrase: string, idleMinutes = DEFAULT_I
   const kek = await deriveVaultKek(passphrase, passSalt, kdfParams);
   const dekWrappedByPass = await wrapDek(kek, dek, 'slot1');
   const wrappedDek2 = await generateGarbageSlot(); // uniform slot 2 (no duress yet)
-  const verifier = await createVerifier(dek);
+  const verifier = await createVerifier(dek, 'vault');
   const prfSalt = generateSalt();
 
   // Snapshot current sync credentials into the vault (encrypted with the DEK) up
@@ -339,7 +340,7 @@ export async function enableParanoid(passphrase: string, idleMinutes = DEFAULT_I
     kdf: kdfParams,
     prfSalt,
     verifier,
-    secrets: await encryptBlob(dek, JSON.stringify(secrets)),
+    secrets: await encryptBlob(dek, JSON.stringify(secrets), ctx('vault-secrets')),
     idleTimeoutMinutes: idleMinutes,
     maxUnlockAttempts: DEFAULT_MAX_ATTEMPTS,
     failedUnlockAttempts: 0,
@@ -883,7 +884,7 @@ export async function confirmOwnerWithSecurityKey(): Promise<boolean> {
       try {
         dek = await unwrapDek(kek, k.dekWrappedByPrf, `prf:${k.credentialId}`);
       } catch { continue; /* not this credential */ }
-      return (await checkVerifier(dek, vault.verifier)) && currentDek !== null;
+      return (await checkVerifier(dek, vault.verifier, 'vault')) && currentDek !== null;
     }
     return false;
   } finally {
@@ -948,7 +949,7 @@ async function doUnlockWithSecurityKey(): Promise<boolean> {
 // resume any interrupted migration, and notify subscribers.
 async function finishUnlock(vault: Vault, dek: CryptoKey, method: UnlockMethod = 'passphrase'): Promise<boolean> {
   lastUnlockFailure = null;
-  if (!(await checkVerifier(dek, vault.verifier))) {
+  if (!(await checkVerifier(dek, vault.verifier, 'vault'))) {
     lastUnlockFailure = 'wrong-credential';
     return false;
   }
@@ -959,7 +960,7 @@ async function finishUnlock(vault: Vault, dek: CryptoKey, method: UnlockMethod =
   let secrets: VaultSecrets | null;
   try {
     secrets = vault.secrets
-      ? (JSON.parse(await decryptBlob(dek, vault.secrets)) as VaultSecrets)
+      ? (JSON.parse(await decryptBlob(dek, vault.secrets, ctx('vault-secrets'))) as VaultSecrets)
       : null;
   } catch (err) {
     recordError('vault.finishUnlock.secrets', err);
@@ -1113,7 +1114,7 @@ export async function wrapDekWithRuk(rukRaw: Uint8Array): Promise<void> {
   if (!currentDek) throw new Error('Unlock the vault before enrolling remote unlock');
   const kek = await importKekFromBytes(rukRaw);
   const dekWrappedByRuk = await wrapDek(kek, currentDek, 'ruk');
-  const rukWrappedByDek = await encryptBlob(currentDek, b64encode(rukRaw));
+  const rukWrappedByDek = await encryptBlob(currentDek, b64encode(rukRaw), ctx('ruk-by-dek', 'current'));
   await db.vault.update('vault', { dekWrappedByRuk, rukWrappedByDek });
 }
 
@@ -1127,7 +1128,7 @@ export async function stageNextRuk(rukRaw: Uint8Array): Promise<void> {
   const kek = await importKekFromBytes(rukRaw);
   await db.vault.update('vault', {
     dekWrappedByRukNext: await wrapDek(kek, currentDek, 'ruk-next'),
-    rukNextWrappedByDek: await encryptBlob(currentDek, b64encode(rukRaw)),
+    rukNextWrappedByDek: await encryptBlob(currentDek, b64encode(rukRaw), ctx('ruk-by-dek', 'next')),
   });
 }
 
@@ -1136,7 +1137,7 @@ export async function getStagedRukRaw(): Promise<Uint8Array | null> {
   if (!currentDek) return null;
   const vault = await db.vault.get('vault');
   if (!vault?.rukNextWrappedByDek) return null;
-  return b64decode(await decryptBlob(currentDek, vault.rukNextWrappedByDek));
+  return b64decode(await decryptBlob(currentDek, vault.rukNextWrappedByDek, ctx('ruk-by-dek', 'next')));
 }
 
 /** A staged RUK nobody received: drop it. */
@@ -1150,7 +1151,7 @@ export async function promoteNextRuk(rukRaw: Uint8Array): Promise<void> {
   const kek = await importKekFromBytes(rukRaw);
   await db.vault.update('vault', {
     dekWrappedByRuk: await wrapDek(kek, currentDek, 'ruk'),
-    rukWrappedByDek: await encryptBlob(currentDek, b64encode(rukRaw)),
+    rukWrappedByDek: await encryptBlob(currentDek, b64encode(rukRaw), ctx('ruk-by-dek', 'current')),
     dekWrappedByRukNext: undefined,
     rukNextWrappedByDek: undefined,
   });
@@ -1164,7 +1165,7 @@ export async function getRukRaw(): Promise<Uint8Array | null> {
   // it too (and with it, remote unlock works for everyone again).
   const wrapped = vault?.rukWrappedByDek ?? vault?.rukNextWrappedByDek;
   if (!wrapped) return null;
-  return b64decode(await decryptBlob(currentDek, wrapped));
+  return b64decode(await decryptBlob(currentDek, wrapped, ctx('ruk-by-dek', vault?.rukWrappedByDek ? 'current' : 'next')));
 }
 
 /** Unlock using a remote-unlock key (RUK) relayed from a trusted device. */
@@ -1211,7 +1212,7 @@ export async function isRemoteUnlockEnrolled(): Promise<boolean> {
  */
 export async function setRemoteApprovers(approvers: RemoteApproverInfo[]): Promise<void> {
   if (!currentDek) throw new Error('Unlock the vault before changing remote unlock');
-  await db.vault.update('vault', { remoteUnlock: { approvers, seal: await encryptBlob(currentDek, JSON.stringify(approvers)) } });
+  await db.vault.update('vault', { remoteUnlock: { approvers, seal: await encryptBlob(currentDek, JSON.stringify(approvers), ctx('approvers')) } });
 }
 
 /**
@@ -1225,11 +1226,11 @@ async function checkRemoteApproverSeal(vault: Vault, dek: CryptoKey): Promise<vo
   if (!remote) return;
   const current = JSON.stringify(remote.approvers ?? []);
   if (!remote.seal) {
-    await db.vault.update('vault', { remoteUnlock: { approvers: remote.approvers ?? [], seal: await encryptBlob(dek, current) } });
+    await db.vault.update('vault', { remoteUnlock: { approvers: remote.approvers ?? [], seal: await encryptBlob(dek, current, ctx('approvers')) } });
     return;
   }
   let sealed: string | null = null;
-  try { sealed = await decryptBlob(dek, remote.seal); } catch { /* unreadable counts as altered */ }
+  try { sealed = await decryptBlob(dek, remote.seal, ctx('approvers')); } catch { /* unreadable counts as altered */ }
   if (sealed === current) return;
   recordError('vault.remoteApproversAltered', new Error('The remote-unlock approver list does not match its seal'));
   await clearRemoteUnlock();
@@ -1324,7 +1325,7 @@ export async function rekeyVault(
   }
   // The row read above must be the one this tab's key belongs to (another tab
   // may have re-keyed meanwhile — its reload signal reaches us only afterwards).
-  if (!(await checkVerifier(currentDek, vault.verifier))) {
+  if (!(await checkVerifier(currentDek, vault.verifier, 'vault'))) {
     throw new Error('The vault changed underneath this tab. Reload the app and try again');
   }
   const newSalt = generateSalt();

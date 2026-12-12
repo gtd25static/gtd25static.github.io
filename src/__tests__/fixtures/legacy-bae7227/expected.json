@@ -1,0 +1,33 @@
+{
+  "recordedWith": "bae7227",
+  "syncPassword": "legacy sync password correct horse battery",
+  "passphrase": "legacy vault passphrase twelve words long",
+  "secondary": "legacy secondary passphrase other words",
+  "pat": "ghp_fixturetoken000000000000000000000000",
+  "repo": "me/gtd25-data",
+  "laptop": "laptop-1",
+  "phone": "phone-1",
+  "salt": "BlnxAciEPg3NYgCL2gV9pg==",
+  "files": {
+    "b-v2": "FILE_V2_PADDED_BOUND",
+    "b-v1": "FILE_V1_BOUND",
+    "b-v0": "FILE_V0_UNBOUND"
+  },
+  "markers": [
+    "LIST_ALPHA",
+    "FOLLOWUPS_BETA",
+    "TASK_ONE_TITLE",
+    "TASK_ONE_DESC",
+    "FOLLOWUP_TWO",
+    "DISCUSSED_ONCE",
+    "SUBTASK_ONE",
+    "LINK_NAME",
+    "FOLDER_NAME",
+    "MAP_NAME",
+    "NODE_ROOT_LABEL"
+  ],
+  "unbound": "UNBOUND_TITLE",
+  "changelog": "CHANGELOG_TITLE",
+  "pending": "PENDING_EDIT_TITLE",
+  "exportPassword": "legacy export password four words"
+}

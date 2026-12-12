@@ -23,7 +23,7 @@ import * as gh from '../../sync/github-api';
 import {
   compactBlobBranch, deleteSharedBlob, getSharedBlobBytes, maybeCompactBlobBranch, BLOB_BRANCH,
 } from '../../sync/shared-blobs';
-import { deriveKey, generateSalt, encryptBytes, cacheEncryptionKey, clearEncryptionKey } from '../../sync/crypto';
+import { deriveKey, generateSalt, encryptLegacyBytes, cacheEncryptionKey, clearEncryptionKey } from '../../sync/crypto';
 
 const KEEP = 'gtd25-shared/.gtd25-keep';
 const entry = (path: string, sha: string) => ({ path, mode: '100644', type: 'blob' as const, sha });
@@ -142,7 +142,7 @@ describe('getSharedBlobBytes legacy fallback', () => {
     const key = await deriveKey('pw', generateSalt());
     cacheEncryptionKey(key, 'salt');
     const plaintext = new Uint8Array([5, 6, 7]);
-    const ciphertext = await encryptBytes(key, plaintext);
+    const ciphertext = await encryptLegacyBytes(key, plaintext);
 
     // First call (ref = blob branch) misses; second call (default branch) hits.
     mGetBinaryFile

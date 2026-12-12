@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import { ctx } from '../../crypto/envelope';
 vi.setConfig({ testTimeout: 20_000 });
 import * as vaultKdf from '../../db/vault-kdf';
 import type { KdfParams } from '../../db/vault-kdf';
@@ -40,7 +41,7 @@ async function craftLegacyVault(): Promise<void> {
     dekWrappedByPass: await wrapDek(legacyKek, dek),
     passSalt,
     verifier: await createVerifier(dek),
-    secrets: await encryptBlob(dek, JSON.stringify({})),
+    secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
     idleTimeoutMinutes: 15,
     migrationState: 'done',
   });
