@@ -104,11 +104,18 @@ describe('the prune after a sync', () => {
 
   beforeEach(() => localStorage.clear());
 
-  it('drops the garbage once per repository key', async () => {
+  it('drops the garbage once per repository key, then squashes the history that held it', async () => {
     await device();
+    expect(fakeRepo.historyLength()).toBeGreaterThan(1);
     await run();
     expect(keys()).toEqual(['phone']);
     expect(localStorage.getItem('gtd25-registry-pruned')).toBeTruthy();
+    expect(fakeRepo.historyLength()).toBe(1); // the old records are no longer reachable from the branch
+    expect(localStorage.getItem('gtd25-history-squashed')).toBe(localStorage.getItem('gtd25-registry-pruned'));
+    // Once: a later sync leaves the history alone.
+    fakeRepo.writeText('other.json', '{}');
+    await run();
+    expect(fakeRepo.historyLength()).toBe(2);
   });
 
   it('does nothing with a stored password that is not the one in use (and backs off)', async () => {

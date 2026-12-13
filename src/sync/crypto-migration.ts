@@ -162,6 +162,34 @@ export async function afterSync(): Promise<void> {
   const { maybeUpgradeRemoteUnlock } = await import('./remote-unlock');
   await maybeUpgradeRemoteUnlock();
   await maybePruneRegistry();
+  await maybeSquashAfterMove();
+}
+
+// Once per repository key on each device, after its registry prune: the
+// default branch's history squashed now, not at the monthly squash — what the
+// move and the prune replaced (older-format ciphertext, unusable registry
+// records) should not stay reachable from the branch for weeks. A squash that
+// loses a race with another device's push is tried again at the next sync.
+const SQUASHED_FOR_KEY = 'gtd25-history-squashed';
+
+async function maybeSquashAfterMove(): Promise<void> {
+  const salt = getCachedSalt();
+  if (!salt || !isKeyringSalt(salt) || isRotationInFlight() || readPrunedFor() !== salt) return;
+  try { if (localStorage.getItem(SQUASHED_FOR_KEY) === salt) return; } catch { return; }
+  if (isParanoidFlagSet() && !isUnlocked()) return;
+  const local = await db.localSettings.get('local');
+  const pat = await getSyncPat();
+  if (!pat || !local?.githubRepo) return;
+  try {
+    if (await getFile(pat, local.githubRepo, ROTATION_MARKER_FILE)) return; // a key change under way: later
+    const { squashDefaultBranchOutcome } = await import('./history-compaction');
+    const outcome = await squashDefaultBranchOutcome(pat, local.githubRepo);
+    if (outcome === 'raced') return; // next sync
+    if (outcome === 'squashed') await db.syncMeta.update('sync-meta', { lastMainSquashAt: Date.now(), mainSquashFailedAt: undefined });
+    try { localStorage.setItem(SQUASHED_FOR_KEY, salt); } catch { /* next sync tries again */ }
+  } catch (err) {
+    recordError('cryptoMigration.historySquash', err);
+  }
 }
 
 // Once per repository key on each device: the registry's unusable entries go

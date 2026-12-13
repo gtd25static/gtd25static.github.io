@@ -110,3 +110,20 @@ describe('maybeSquashDefaultBranch after a failure (reliability review)', () => 
     expect((await db.syncMeta.get('sync-meta'))?.mainSquashFailedAt).toBeUndefined();
   });
 });
+
+describe('maybeSquashDefaultBranch when another device pushes meanwhile', () => {
+  it('a squash that lost the race is not counted as done: the next sync tries again', async () => {
+    await db.syncMeta.put({ id: 'sync-meta', lastMainSquashAt: 0 } as never);
+    mGetRef.mockResolvedValueOnce('head1').mockResolvedValueOnce('head2');
+    mGetCommit.mockResolvedValue({ treeSha: 'tree1', parents: ['p1'] });
+    mCreateCommit.mockResolvedValue('commit2');
+    await maybeSquashDefaultBranch('pat', 'u/r');
+    expect(mUpdateRef).not.toHaveBeenCalled();
+    expect((await db.syncMeta.get('sync-meta'))?.lastMainSquashAt).toBe(0); // still due
+
+    mGetRef.mockResolvedValue('head3');
+    await maybeSquashDefaultBranch('pat', 'u/r');
+    expect(mUpdateRef).toHaveBeenCalledWith('pat', 'u/r', 'main', 'commit2', true);
+    expect((await db.syncMeta.get('sync-meta'))?.lastMainSquashAt).toBeGreaterThan(0);
+  });
+});

@@ -24,12 +24,21 @@ const MAIN_SQUASH_RETRY_MS = 24 * 60 * 60 * 1000;
  * empty, or a concurrent push raced us).
  */
 export async function squashDefaultBranch(pat: string, repo: string): Promise<boolean> {
+  return (await squashDefaultBranchOutcome(pat, repo)) === 'squashed';
+}
+
+/**
+ * squashDefaultBranch, saying why when it did not squash: 'single' (one root
+ * commit already, or no branch: nothing to gain) or 'raced' (another device
+ * pushed meanwhile: worth trying again).
+ */
+export async function squashDefaultBranchOutcome(pat: string, repo: string): Promise<'squashed' | 'single' | 'raced'> {
   const branch = await getDefaultBranch(pat, repo);
   const head = await getRef(pat, repo, branch);
-  if (!head) return false;
+  if (!head) return 'single';
 
   const { treeSha, parents } = await getCommit(pat, repo, head);
-  if (parents.length === 0) return false; // already a single root commit — nothing to gain
+  if (parents.length === 0) return 'single'; // already a single root commit — nothing to gain
 
   const newCommit = await createCommit(pat, repo, {
     message: 'gtd25: compact history', tree: treeSha, parents: [],
@@ -39,10 +48,10 @@ export async function squashDefaultBranch(pat: string, repo: string): Promise<bo
   const head2 = await getRef(pat, repo, branch);
   if (head2 !== head) {
     console.warn('Default branch changed during history compaction — skipping force-update');
-    return false;
+    return 'raced';
   }
   await updateRef(pat, repo, branch, newCommit, true);
-  return true;
+  return 'squashed';
 }
 
 /**
@@ -73,11 +82,16 @@ export async function maybeSquashDefaultBranch(pat: string, repo: string): Promi
   // each time. Once a day is enough.
   if (meta?.mainSquashFailedAt && now - meta.mainSquashFailedAt < MAIN_SQUASH_RETRY_MS) return;
 
+  let outcome: Awaited<ReturnType<typeof squashDefaultBranchOutcome>>;
   try {
-    await squashDefaultBranch(pat, repo);
+    outcome = await squashDefaultBranchOutcome(pat, repo);
   } catch (err) {
     await db.syncMeta.update('sync-meta', { mainSquashFailedAt: now });
     throw err;
   }
+  // Another device pushed meanwhile (likely with several syncing at once): not
+  // done — the next sync tries again. It used to count as done, and a squash
+  // asked for after a key change then waited a month.
+  if (outcome === 'raced') return;
   await db.syncMeta.update('sync-meta', { lastMainSquashAt: now, mainSquashFailedAt: undefined });
 }
