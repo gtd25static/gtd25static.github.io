@@ -30,9 +30,13 @@ function failAll(err: Error): void {
   pending.clear();
 }
 
-/** Drop the worker for good: what it was computing is abandoned, every caller falls back. */
-function retireWorker(w: Worker, why: string): void {
-  if (worker === w) worker = null;
+/**
+ * Drop the worker: what it was computing is abandoned, every caller falls back.
+ * For good when it could not run at all; after a timeout a fresh one is tried
+ * next time (one stuck derivation should not freeze every later one on the page).
+ */
+function retireWorker(w: Worker, why: string, forGood = true): void {
+  if (worker === w) worker = forGood ? null : undefined;
   w.terminate();
   failAll(new Error(why));
 }
@@ -68,9 +72,10 @@ function viaWorker(w: Worker, p: Argon2Params): Promise<Uint8Array> {
     const id = ++nextId;
     // A worker that has not answered in this long is stuck: terminated, so it
     // does not keep computing (and holding its memory) beside the fallback.
+    // The worker runs one derivation at a time: the ones queued ahead count too.
     const timer = setTimeout(() => {
-      if (pending.has(id)) retireWorker(w, 'Argon2 worker timed out');
-    }, WORKER_TIMEOUT_MS);
+      if (pending.has(id)) retireWorker(w, 'Argon2 worker timed out', false);
+    }, WORKER_TIMEOUT_MS * (pending.size + 1));
     pending.set(id, {
       resolve: (out) => { clearTimeout(timer); resolve(out); },
       reject: (err) => { clearTimeout(timer); reject(err); },

@@ -275,6 +275,40 @@ describe('remote unlock keeps itself in working order (after a sync, unlocked)',
     await unlockRoundTrip();
   });
 
+  it('finishes a removal a dead tab left half-way — without handing the key to the device removed', async () => {
+    await enrollTwoApprovers();
+    await actAsLaptop();
+    cacheEncryptionKey(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), KEYRING_SALT);
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(true);
+
+    // What removeApprover(PHONE2) leaves when its tab dies after staging.
+    const next = crypto.getRandomValues(new Uint8Array(32));
+    localStorage.setItem('gtd25-ruk-staged-for', JSON.stringify({ op: 'remove', target: PHONE2 }));
+    await vault.stageNextRuk(next);
+
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(true);
+    const v = (await db.vault.get('vault'))!;
+    expect(v.remoteUnlock!.approvers.map((a) => a.deviceId)).toEqual([PHONE]);
+    expect(v.rukNextWrappedByDek).toBeUndefined();
+    expect(Array.from((await vault.getRukRaw())!)).toEqual(Array.from(next));
+    // The tablet was never handed the key that now opens: no invite from the laptop is left for it.
+    const tabletInboxAfter = files[ru.approverInboxPath(PHONE2)]?.data;
+    expect(tabletInboxAfter ? JSON.parse(tabletInboxAfter)[LAP] : undefined).toBeUndefined();
+    expect(localStorage.getItem('gtd25-ruk-staged-for')).toBeNull();
+  });
+
+  it('a removal never reuses a key staged for something else (it may be in the removed device\'s hands)', async () => {
+    await enrollTwoApprovers();
+    await actAsLaptop();
+    const reissued = crypto.getRandomValues(new Uint8Array(32));
+    localStorage.setItem('gtd25-ruk-staged-for', JSON.stringify({ op: 'reissue' }));
+    await vault.stageNextRuk(reissued);
+    await ru.removeApprover(lapCtx(), PHONE2);
+    const now = (await vault.getRukRaw())!;
+    expect(Array.from(now)).not.toEqual(Array.from(reissued));
+    expect((await db.vault.get('vault'))!.remoteUnlock!.approvers.map((a) => a.deviceId)).toEqual([PHONE]);
+  });
+
   it('refuses, before staging anything, to hand a key to an approver whose build cannot read HPKE', async () => {
     await enrollTwoApprovers();
     await actAsLaptop();

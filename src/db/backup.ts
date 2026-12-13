@@ -197,6 +197,9 @@ export async function createLocalBackup({ reason = 'change' }: { reason?: Backup
       ? { id, timestamp, reason, encrypted: await encryptBlob(key, JSON.stringify(payload), ctx('local-backup', id)) }
       : { id, timestamp, reason, ...payload };
 
+    // The at-rest key changed while this ran (a re-key, the secondary passphrase's
+    // re-init, a lock): what was read belongs to the key that is gone. Not kept.
+    if (key && getActiveAtRestKey() !== key) return true;
     await db.localBackups.put(backup);
     await pruneOldBackups();
     return true;

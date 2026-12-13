@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { getFile, putFile, deleteFile, getRef, RateLimitError } from '../../sync/github-api';
+import { getFile, putFile, deleteFile, getRef, updateRef, RateLimitError } from '../../sync/github-api';
 
 // GitHub's occasional 5xx or dropped connection is retried inside each request
 // (github-api apiFetch); what is not transient is not.
@@ -73,5 +73,44 @@ describe('transient GitHub failures are retried', () => {
     fetchMock.mockImplementation(() => { ctl.abort(); return Promise.reject(new DOMException('aborted', 'AbortError')); });
     await expect(settle(getFile('pat', 'o/r', 'f.json', ctl.signal))).rejects.toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a forced ref move is never sent twice', () => {
+  const refBody = (sha: string) => ({ object: { sha } });
+  const patches = () => fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'PATCH').length;
+
+  it('an unclear failure after which the branch is on the new commit: done, without a second move', async () => {
+    fetchMock.mockResolvedValueOnce(json(502, {})).mockResolvedValueOnce(json(200, refBody('new')));
+    await settle(updateRef('pat', 'o/r', 'main', 'new', true));
+    expect(patches()).toBe(1);
+  });
+
+  it('a lost reply while another device pushed on top: failed, and the push is not moved over', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(json(200, refBody('their-push')));
+    await expect(settle(updateRef('pat', 'o/r', 'main', 'new', true))).rejects.toThrow(/updateRef/);
+    expect(patches()).toBe(1);
+  });
+
+  it('a refused move (422) fails at once; a fast-forward keeps the usual retry', async () => {
+    fetchMock.mockResolvedValueOnce(json(422, {}));
+    await expect(settle(updateRef('pat', 'o/r', 'main', 'new', true))).rejects.toThrow(/422/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(json(503, {})).mockResolvedValueOnce(json(200, refBody('new')));
+    await settle(updateRef('pat', 'o/r', 'main', 'new', false));
+    expect(patches()).toBe(2);
+  });
+});
+
+describe('a large upload that times out is not sent again', () => {
+  it('over 1 MiB: one try; a small write is retried', async () => {
+    const timeout = () => Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+    fetchMock.mockRejectedValueOnce(timeout());
+    await expect(settle(putFile('pat', 'o/r', 'big.json', 'x'.repeat(1024 * 1024 + 1), 'sha-1'))).rejects.toThrow(/timed out/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockReset();
+    fetchMock.mockRejectedValueOnce(timeout()).mockResolvedValueOnce(json(201, { content: { sha: 'new' } }));
+    expect(await settle(putFile('pat', 'o/r', 'small.json', 'x', 'sha-1'))).toBe('new');
   });
 });

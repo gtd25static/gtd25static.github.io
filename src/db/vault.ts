@@ -655,6 +655,10 @@ async function applySecondaryUnlock(vault: Vault, realDek: CryptoKey, secondaryK
     currentDek = realDek; // make the real DEK the middleware read-key for the re-key
     const newDek = await reinitVaultWithPlaceholders(vault, realDek, secondaryKek);
     currentDek = null;
+    // A safety copy started before the swap (the one a few seconds after start,
+    // say) may have landed after the re-init's purge: gone too. Any still in
+    // flight now finds the key changed and keeps nothing.
+    await purgeLocalBackups();
     rekeying = false; // from here on, locks behave as during any other unlock
     const lockAskedMeanwhile = lockDeferredByRekey;
     lockDeferredByRekey = false;
@@ -1113,7 +1117,8 @@ async function writeRukState(vaultPatch: Partial<Vault>, psk: { current?: Uint8A
     const ruk = psk[slot];
     if (ruk === undefined) continue;
     if (ruk === null) { derived[slot] = null; continue; }
-    if (!local?.deviceId) continue; // no id to bind it to: left as it is
+    // No id to bind it to: dropped rather than left deriving from the old key.
+    if (!local?.deviceId) { derived[slot] = null; continue; }
     const bytes = await requestPskFromRuk(ruk, local.deviceId);
     derived[slot] = b64encode(bytes);
     bytes.fill(0);

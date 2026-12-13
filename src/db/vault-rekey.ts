@@ -107,7 +107,7 @@ export async function rekeyVaultContent(input: RekeyInput): Promise<{ newDek: Cr
   //    them through whatever key it holds: no crypto runs inside the transaction
   //    (Safari), and nothing reads raw ciphertext through a bypass window.
   const tables = CONTENT_TABLES.map((t) => t.table());
-  await db.transaction('rw', [...tables, db.changeLog, db.sharedBlobs, db.vault, db.syncConflicts], async () => {
+  await db.transaction('rw', [...tables, db.changeLog, db.sharedBlobs, db.vault, db.syncConflicts, db.localSettings], async () => {
     for (const t of CONTENT_TABLES) {
       await t.table().clear();
       const enc = encByTable.get(t.name) ?? [];
@@ -119,6 +119,9 @@ export async function rekeyVaultContent(input: RekeyInput): Promise<{ newDek: Cr
     await db.syncConflicts.clear();
     if (encConflicts.length) await db.syncConflicts.bulkPut(encConflicts as never[]);
     await db.vault.put(newVault);
+    // The request psk derives from the remote-unlock key just dropped: it goes
+    // with it (the re-issue that follows derives a new one).
+    await db.localSettings.update('local', { remoteUnlockRequestPsk: undefined });
   });
 
   return { newDek, result: { securityKeysDropped, remoteUnlock: enrolled ? 'turned-off' : 'none' } };

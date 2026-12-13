@@ -247,11 +247,16 @@ async function rotateHoldingLock(
       await putFile(creds.pat, creds.repo, ROTATION_MARKER_FILE, JSON.stringify(pinned));
     } catch (err) {
       if (!(err instanceof Error && err.message === 'CONFLICT')) throw err;
-      if (!pin) {
-        await db.syncMeta.update('sync-meta', { keyRotation: undefined });
-        await forgetPreviousSyncPassword();
+      // A create retried after it landed (its reply lost) meets its own mark: ours, go on.
+      const existing = await getFile(creds.pat, creds.repo, ROTATION_MARKER_FILE);
+      const there = existing ? parsePin(existing.data) : null;
+      if (there?.newSalt !== pinned.newSalt || there.newVerifier !== pinned.newVerifier) {
+        if (!pin) {
+          await db.syncMeta.update('sync-meta', { keyRotation: undefined });
+          await forgetPreviousSyncPassword();
+        }
+        throw new Error('A password change was just started on another device. Finish it there — or forget it there — then try again.');
       }
-      throw new Error('A password change was just started on another device. Finish it there — or forget it there — then try again.');
     }
   }
 

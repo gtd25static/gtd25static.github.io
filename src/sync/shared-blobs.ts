@@ -19,7 +19,7 @@
 import { db } from '../db';
 import type { SharedItem } from '../db/models';
 import {
-  getBinaryFile, putBinaryFile, transferTimeoutMs,
+  getBinaryFile, putBinaryFile, getFileSha, transferTimeoutMs,
   getRef, createRef, updateRef, getCommit, getTree, createTree, createCommit, createBlobBase64,
   type GitTreeEntry,
 } from './github-api';
@@ -313,8 +313,26 @@ export async function uploadSharedBlob(blobId: string, plaintext: Uint8Array): P
   const key = await requireSyncKey();
   const ciphertext = await sealSharedBlob(key, plaintext, blobId);
   await ensureBlobBranch(creds);
-  await putBinaryFile(creds.pat, creds.repo, blobPath(blobId), ciphertext, undefined, undefined, BLOB_BRANCH);
+  try {
+    await putBinaryFile(creds.pat, creds.repo, blobPath(blobId), ciphertext, undefined, undefined, BLOB_BRANCH);
+  } catch (err) {
+    // A create retried after it landed (its reply lost) meets itself: the id is
+    // fresh, so the file there with exactly these bytes is this upload.
+    if (!(err instanceof Error && err.message === 'CONFLICT')) throw err;
+    const there = await getFileSha(creds.pat, creds.repo, blobPath(blobId), undefined, BLOB_BRANCH);
+    if (there !== await gitBlobSha(ciphertext)) throw err;
+  }
   await cacheBlobLocalBestEffort(blobId, plaintext);
+}
+
+/** The id git gives these bytes as a blob: SHA-1 of "blob <length>\0" ‖ bytes. */
+async function gitBlobSha(bytes: Uint8Array): Promise<string> {
+  const head = new TextEncoder().encode(`blob ${bytes.length}\0`);
+  const all = new Uint8Array(head.length + bytes.length);
+  all.set(head);
+  all.set(bytes, head.length);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-1', all));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /** Time budget for downloading a file of `size` bytes (unknown: the folder cap). */

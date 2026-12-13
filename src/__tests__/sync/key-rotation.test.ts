@@ -362,6 +362,22 @@ describe('rotateSyncKey resumes', () => {
     expect(await decryptSharedBlob(newKey, bytes, 'b1')).toEqual(PLAIN.b1);
   });
 
+  it('a mark whose create landed with its reply lost is taken for its own, not another device\'s', async () => {
+    await seed();
+    const realPutFile = fakeRepo.api.putFile;
+    let once = true;
+    vi.spyOn(fakeRepo.api, 'putFile').mockImplementation(async (pat, repo, path, content, sha) => {
+      const out = await realPutFile(pat, repo, path, content, sha);
+      if (path === ROTATION_MARKER_FILE && once) { once = false; throw new Error('CONFLICT'); }
+      return out;
+    });
+    await rotateSyncKey(NEW_PW);
+    vi.restoreAllMocks();
+    mockSyncNow.mockResolvedValue(0);
+    expect(JSON.parse(fakeRepo.readText(SNAPSHOT_FILE)!).encryptionSalt).not.toBe(oldSalt);
+    expect(fakeRepo.readText(ROTATION_MARKER_FILE)).toBeNull();
+  });
+
   it('after dying between the shared files and the snapshot: same password completes, another is refused', async () => {
     await seed();
     const realPutFile = fakeRepo.api.putFile;

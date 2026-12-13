@@ -68,6 +68,8 @@ const SYNC_HISTORY_KEYS = [
   'gtd25-registry-pruned',
   'gtd25-registry-prune-backoff',
   'gtd25-history-squashed',
+  'gtd25-history-squash-retry-at',
+  'gtd25-ruk-staged-for',
   'gtd25-ruk-handout-salt',
   'gtd25-ruk-upgrade-backoff',
   // Written by builds of 2026-12-12/13 only, while the formats moved; may still be here.

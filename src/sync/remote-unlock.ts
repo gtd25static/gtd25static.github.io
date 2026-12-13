@@ -20,7 +20,7 @@ import { importKekFromBytes } from '../db/vault-crypto';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
 import { wrapDekWithRuk, stageNextRuk, promoteNextRuk, getStagedRukRaw, unlockWithRemoteKey, clearRemoteUnlock, getVaultSecrets, getRukRaw, isRemoteUnlockEnrolled, isUnlocked, setRemoteApprovers } from '../db/vault';
 export { isRemoteUnlockEnrolled } from '../db/vault'; // re-exported so the UI imports it from one place
-import { getCachedSalt } from './crypto';
+import { getCachedSalt, getCachedEncryptionKey } from './crypto';
 import { keyringBits, keyringOf, isKeyringSalt, HPKE_PSK_LABEL } from '../crypto/keys';
 import { isRotationInFlight } from './rotation-state';
 import { deriveRegistryMacKey, deriveRegistrySealKey } from './remote-unlock-crypto';
@@ -421,6 +421,29 @@ const UPGRADE_BACKOFF_KEY = 'gtd25-ruk-upgrade-backoff';
 // Set by the builds of 2026-12-13 while their move to HPKE had a new key staged:
 // a key staged under it is that move's to finish (the re-hand-out does).
 const UPGRADE_STAGED_KEY = 'gtd25-ruk-upgrade-staged';
+// Which hand-out staged the key now staged, and for whom: a tab killed half-way
+// leaves it staged, and the re-hand-out finishes it the way it was meant —
+// a removal never by handing the key to the device it removes.
+const STAGED_FOR_KEY = 'gtd25-ruk-staged-for';
+type StagedFor = { op: 'reissue' | 'upgrade' } | { op: 'remove'; target: string };
+
+function readStagedFor(): StagedFor | null {
+  try {
+    const v = JSON.parse(readLocal(STAGED_FOR_KEY) ?? 'null') as StagedFor | null;
+    if (v && (v.op === 'reissue' || v.op === 'upgrade' || (v.op === 'remove' && typeof v.target === 'string'))) return v;
+  } catch { /* unreadable: unknown */ }
+  return readLocal(UPGRADE_STAGED_KEY) === '1' ? { op: 'upgrade' } : null;
+}
+
+async function stageFor(why: StagedFor, ruk: Uint8Array): Promise<void> {
+  writeLocal(STAGED_FOR_KEY, JSON.stringify(why)); // before: a key staged with no record is never finished
+  await stageNextRuk(ruk);
+}
+
+function clearStagedFor(): void {
+  writeLocal(STAGED_FOR_KEY, null);
+  writeLocal(UPGRADE_STAGED_KEY, null);
+}
 
 /** After a hand-out reached EVERY approver: their invites are sealed for `salt`'s keyring (if it is still the one in use). */
 function markHandedOut(salt: string | null): void {
@@ -455,9 +478,6 @@ async function invitePsk(macKey: CryptoKey): Promise<{ psk: Uint8Array; id: stri
 async function deliverRuk(
   c: { pat: string; repo: string; deviceId: string; macKey: CryptoKey }, identity: DeviceIdentity, a: RemoteApproverInfo, ruk: Uint8Array,
 ): Promise<void> {
-  // Every build that can be an approver now speaks HPKE (a device on one that
-  // does not has to update first: its registry entry says which it runs).
-  requireHpke([a]);
   const ts = Date.now();
   const psk = await invitePsk(c.macKey);
   try {
@@ -609,17 +629,18 @@ async function reissueRemoteUnlockLocked(ctx?: EnrollContext): Promise<boolean> 
     requireHpke(approvers);
     const identity = await ensureDeviceIdentity();
     const staged = await getStagedRukRaw(); // an earlier interrupted hand-out: reuse what some may hold
-    if (staged) ruk.set(staged);
-    else await stageNextRuk(ruk); // opens the vault for whoever gets it, even if the hand-out dies
+    if (staged) { ruk.set(staged); staged.fill(0); writeLocal(STAGED_FOR_KEY, JSON.stringify({ op: 'reissue' })); }
+    else await stageFor({ op: 'reissue' }, ruk); // opens the vault for whoever gets it, even if the hand-out dies
     for (const a of approvers) await deliverRuk(c, identity, a, ruk);
     await promoteNextRuk(ruk);
+    clearStagedFor();
     markHandedOut(salt);
     await setRemoteApprovers(approvers);
     await db.localSettings.update('local', { githubPat: c.pat });
     return true;
   } catch (err) {
     recordError('remoteUnlock.reissue', err);
-    await disableRemoteUnlock();
+    await disableRemoteUnlockLocked();
     return false;
   } finally {
     ruk.fill(0);
@@ -662,7 +683,7 @@ async function removeApproverLocked(ctx: EnrollContext, targetDeviceId: string):
     // Nothing left to hold a rotated RUK; a lone wrap would just be dead weight.
     await removeApproverInvite(pat, repo, targetDeviceId, deviceId)
       .catch((err) => recordError('remoteUnlock.removeApprover.invite', err));
-    await disableRemoteUnlock();
+    await disableRemoteUnlockLocked();
     return { remaining: 0 };
   }
 
@@ -672,19 +693,25 @@ async function removeApproverLocked(ctx: EnrollContext, targetDeviceId: string):
   // A retry after an interrupted removal hands out the key already staged: some
   // approvers hold it, and a fresh one replaced it before reaching them — then,
   // if nobody was reached, was discarded, leaving them a key that opened nothing.
-  const staged = await getStagedRukRaw();
+  // Only a key staged for removing THIS device: one staged for anything else
+  // (a re-issue, the move to HPKE, removing another device) may already be in
+  // the hands of the device being removed.
+  const stagedFor = readStagedFor();
+  const sameRemoval = stagedFor?.op === 'remove' && stagedFor.target === targetDeviceId;
+  const staged = sameRemoval ? await getStagedRukRaw() : null;
   const ruk = staged ?? crypto.getRandomValues(new Uint8Array(32));
   let delivered = 0;
   try {
     // Staged first: an approver handed the new key can unlock with it even if
     // this dies before the end (it used to hold a key that opened nothing).
-    if (!staged) await stageNextRuk(ruk);
+    if (!staged) await stageFor({ op: 'remove', target: targetDeviceId }, ruk);
     for (const a of staying) {
       await deliverRuk(ctx, identity, a, ruk);
       delivered++;
     }
     // Every remaining approver has the new key — now make it the one that opens.
     await promoteNextRuk(ruk);
+    clearStagedFor();
     markHandedOut(salt);
   } catch (err) {
     // Be exact about the state we are leaving behind. The staged key opens the
@@ -736,14 +763,18 @@ async function maybeRehandoutRemoteUnlockLocked(ctx?: EnrollContext): Promise<bo
   const listed = vault?.remoteUnlock?.approvers ?? [];
   if (listed.length === 0) return false;
   const staged = await getStagedRukRaw();
-  const stagedByUpgrade = !!staged && readLocal(UPGRADE_STAGED_KEY) === '1';
-  if (staged && !stagedByUpgrade) { staged.fill(0); return false; } // another hand-out mid-way: the user's retry finishes it
-  const due = stagedByUpgrade
+  if (!staged) clearStagedFor(); // whatever staged one has finished (or was dropped)
+  const stagedFor = staged ? readStagedFor() : null;
+  if (staged && !stagedFor) { staged.fill(0); return false; } // staged with no record of why: the user's retry finishes it
+  const due = !!staged
     || readLocal(HANDOUT_SALT_KEY) !== salt
-    || !(await db.localSettings.get('local'))?.remoteUnlockRequestPsk?.current
-    || listed.some((a) => !a.caps?.includes(CAP_HPKE));
-  if (!due) { staged?.fill(0); return false; }
+    || !(await db.localSettings.get('local'))?.remoteUnlockRequestPsk?.current;
+  if (!due) return false;
   const backoff = (() => { try { return JSON.parse(readLocal(UPGRADE_BACKOFF_KEY) ?? 'null') as { failures: number; nextAt: number } | null; } catch { return null; } })();
+  const holdOff = () => {
+    const failures = (backoff?.failures ?? 0) + 1;
+    writeLocal(UPGRADE_BACKOFF_KEY, JSON.stringify({ failures, nextAt: Date.now() + Math.min(24 * 3600_000, 15 * 60_000 * 2 ** (failures - 1)) }));
+  };
   if (backoff && Date.now() < backoff.nextAt) { staged?.fill(0); return false; }
   const c = ctx ?? await buildEnrollContext().catch(() => null);
   if (!c || !keyringOf(c.macKey)) { staged?.fill(0); return false; }
@@ -751,30 +782,50 @@ async function maybeRehandoutRemoteUnlockLocked(ctx?: EnrollContext): Promise<bo
   if (!ruk) return false;
   try {
     const authentic = await readAuthenticRegistry(c.pat, c.repo, c.macKey);
-    const approvers = withCurrentCaps(stillEligible(listed, authentic), authentic);
-    if (approvers.length !== listed.length) return false; // someone left: the user's call, in Settings
-    requireHpke(approvers);
+    // A registry key that verifies nobody (this device's own entry included) is
+    // not the one the approvers hold: invites sealed under it would open for no one.
+    if (!authentic.some((e) => e.deviceId === c.deviceId || listed.some((a) => a.deviceId === e.deviceId))) { holdOff(); return false; }
+    const keep = stagedFor?.op === 'remove' ? listed.filter((a) => a.deviceId !== stagedFor.target) : listed;
+    const approvers = withCurrentCaps(stillEligible(keep, authentic), authentic);
+    // Someone left (turned Paranoid, new identity): the user's call, in Settings.
+    if (approvers.length !== keep.length || approvers.length === 0) { holdOff(); return false; }
     const identity = await ensureDeviceIdentity();
     for (const a of approvers) await deliverRuk(c, identity, a, ruk);
-    // The same key re-wrapped (or the staged one made current), with its request psk.
+    // Still the key it handed out (a re-key or "Turn off" in another tab would
+    // have changed it): then the same key re-wrapped — or the staged one made
+    // current — with its request psk.
+    const now = staged ? await getStagedRukRaw() : await getRukRaw();
+    const unchanged = !!now && now.length === ruk.length && now.every((b, k) => b === ruk[k]);
+    now?.fill(0);
+    if (!unchanged || !(await isRemoteUnlockEnrolled())) return false;
     await promoteNextRuk(ruk);
+    clearStagedFor();
     await setRemoteApprovers(approvers);
+    if (stagedFor?.op === 'remove') {
+      await removeApproverInvite(c.pat, c.repo, stagedFor.target, c.deviceId)
+        .catch((err) => recordError('remoteUnlock.removeApprover.invite', err));
+    }
   } catch (err) {
     recordError('remoteUnlock.rehandout', err);
-    const failures = (backoff?.failures ?? 0) + 1;
-    writeLocal(UPGRADE_BACKOFF_KEY, JSON.stringify({ failures, nextAt: Date.now() + Math.min(24 * 3600_000, 15 * 60_000 * 2 ** (failures - 1)) }));
+    holdOff();
     return false;
   } finally {
     ruk.fill(0);
   }
-  writeLocal(UPGRADE_STAGED_KEY, null);
   writeLocal(UPGRADE_BACKOFF_KEY, null);
   markHandedOut(salt);
   return true;
 }
 
 /** Tear down remote unlock on this (paranoid) device and re-lock the PAT away. */
-export async function disableRemoteUnlock(): Promise<void> {
+export function disableRemoteUnlock(): Promise<void> {
+  // Under the hand-out lock: a re-hand-out finishing meanwhile would wrap the
+  // vault for the approvers again, against the user's choice.
+  return withHandoutLock(() => disableRemoteUnlockLocked());
+}
+
+async function disableRemoteUnlockLocked(): Promise<void> {
+  clearStagedFor();
   await clearRemoteUnlock();
   if (isParanoidFlagSet()) {
     // PAT goes back to vault-only (it remains encrypted in vault.secrets).
@@ -1388,7 +1439,7 @@ export async function requestRemoteUnlock(pat: string, repo: string, deviceId: s
   // HPKE under each request psk this device holds (the current remote-unlock
   // key's and, mid hand-out, the staged one's: the approver may hold either).
   const psks = [local?.remoteUnlockRequestPsk?.current, local?.remoteUnlockRequestPsk?.next].filter((p): p is string => !!p);
-  if (psks.length === 0 || !approvers.every((a) => a.caps?.includes(CAP_HPKE))) {
+  if (psks.length === 0) {
     throw new Error('Remote unlock needs setting up again on this device (Settings → Security, once unlocked)');
   }
   const kForApprover: Record<string, RequestKey> = {};
@@ -1744,6 +1795,13 @@ export async function retireApproverRole(): Promise<void> {
 let registryMacKeyCache: { sp: string; salt: string; key: Promise<CryptoKey> } | null = null;
 
 export async function getRegistryMacKey(): Promise<CryptoKey | null> {
+  // The keyring of the key the last sync verified, when there is one: the stored
+  // password may be an older one (a new one typed at a prompt with "remember"
+  // unticked), and a registry key from it MACs entries — and seals invites — that
+  // nobody else can verify or open.
+  const cached = getCachedEncryptionKey();
+  const ring = cached ? keyringOf(cached) : undefined;
+  if (ring) return ring.registryMac;
   const sp = await getSyncPassword();
   const salt = getCachedSalt();
   if (!sp || !salt) return null;

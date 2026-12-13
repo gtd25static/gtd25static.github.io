@@ -132,6 +132,13 @@ describe('remote-unlock: MAC-authenticated registry', () => {
     expect(await readAuthenticRegistry('pat', 'me/repo', wrong)).toEqual([]);
   });
 
+  it('the registry key comes from the keyring of the key in use, not from an older stored password', async () => {
+    const ring = await __keyringFromMasterForTests(new Uint8Array(32).fill(5));
+    cacheEncryptionKey(ring.content, generateSyncSalt());
+    await db.localSettings.update('local', { encryptionPassword: 'an older password, still stored' });
+    expect(await getRegistryMacKey()).toBe(ring.registryMac);
+  });
+
   it('publishOwnRegistryEntry is a no-op until sync salt is available', async () => {
     await db.localSettings.update('local', { deviceId: 'd', githubRepo: 'r', githubPat: 'p', encryptionPassword: 'pw' });
     expect(await publishOwnRegistryEntry()).toBe(false); // no cached salt yet

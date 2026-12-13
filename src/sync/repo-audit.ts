@@ -13,7 +13,7 @@
 import { getBinaryFile, getCommit, getDefaultBranch, getFile, getHistoryEnds, getRef, getTree, listBranches } from './github-api';
 import { Tally, finish, classifyBytes, classifyText, type AuditReport } from '../crypto/audit';
 import { isKeyringSalt } from '../crypto/keys';
-import { BLOB_BRANCH, KEEP_PATH } from './shared-blobs';
+import { BLOB_BRANCH, KEEP_PATH, sharedBlobDownloadTimeoutMs } from './shared-blobs';
 
 interface Branch { name: string; tip: Map<string, string>; root: Map<string, string>; rootSha: string; commits: number; truncated: boolean }
 
@@ -78,7 +78,7 @@ function auditRemoteUnlockFile(t: Tally, json: string, where: string): void {
 async function auditFile(t: Tally, pat: string, repo: string, path: string, ref: string, branch: string, where: string): Promise<void> {
   if (branch === BLOB_BRANCH || path.startsWith('gtd25-shared/')) {
     if (path === KEEP_PATH) return;
-    t.add(`shared files${where}`, classifyBytes(await getBinaryFile(pat, repo, path, undefined, ref)));
+    t.add(`shared files${where}`, classifyBytes(await getBinaryFile(pat, repo, path, undefined, ref, sharedBlobDownloadTimeoutMs())));
     return;
   }
   if (!path.endsWith('.json')) return;

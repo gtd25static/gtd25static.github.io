@@ -192,10 +192,14 @@ describe('rekeyVault rewrites the device under a new key', () => {
     const approvers = [{ deviceId: 'phone', name: 'Phone', ecdhPub: { kty: 'EC' } as JsonWebKey, ecdsaPub: { kty: 'EC' } as JsonWebKey }];
     await db.vault.update('vault', { remoteUnlock: { approvers } });
 
+    await db.localSettings.update('local', { remoteUnlockRequestPsk: { current: 'cHNr' } });
+
     const result = await rekeyVault(REAL);
 
     const after = (await db.vault.get('vault'))!;
     expect(result.remoteUnlock).toBe('turned-off');
+    // The request psk derived from the dropped key goes with it.
+    expect((await db.localSettings.get('local'))?.remoteUnlockRequestPsk).toBeUndefined();
     expect(after.dekWrappedByRuk).toBeUndefined();
     expect(await getRukRaw()).toBeNull();
     lock();

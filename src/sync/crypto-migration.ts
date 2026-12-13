@@ -15,7 +15,7 @@ import { isKeyringSalt } from '../crypto/keys';
 import { getCachedSalt, getCachedEncryptionKey, deriveKey, checkVerifier, createVerifier } from './crypto';
 import { isRotationInFlight } from './rotation-state';
 import { getFile } from './github-api';
-import { ROTATION_MARKER_FILE } from './sync-engine';
+import { ROTATION_MARKER_FILE, SYNC_LOCK_NAME } from './sync-engine';
 import { getSyncPat } from './sync-credentials';
 import { recordError } from '../lib/diagnostics';
 
@@ -37,12 +37,20 @@ async function passwordOpens(password: string, salt: string, key: CryptoKey): Pr
   return checkVerifier(await deriveKey(password, salt), await createVerifier(key));
 }
 
+// One run at a time in this tab: syncs that end close together each scheduled one.
+let afterSyncRunning = false;
+
 export async function afterSync(): Promise<void> {
-  if (!enabled) return;
-  const { maybeRehandoutRemoteUnlock } = await import('./remote-unlock');
-  await maybeRehandoutRemoteUnlock();
-  await maybePruneRegistry();
-  await maybeSquashAfterMove();
+  if (!enabled || afterSyncRunning) return;
+  afterSyncRunning = true;
+  try {
+    const { maybeRehandoutRemoteUnlock } = await import('./remote-unlock');
+    await maybeRehandoutRemoteUnlock();
+    await maybePruneRegistry();
+    await maybeSquashAfterMove();
+  } finally {
+    afterSyncRunning = false;
+  }
 }
 
 // Once per repository key on each device, after its registry prune: the
@@ -51,11 +59,17 @@ export async function afterSync(): Promise<void> {
 // records) should not stay reachable from the branch for weeks. A squash that
 // loses a race with another device's push is tried again at the next sync.
 const SQUASHED_FOR_KEY = 'gtd25-history-squashed';
+// After a squash that raced or failed: not before this time (an hour on).
+const SQUASH_RETRY_AT_KEY = 'gtd25-history-squash-retry-at';
+const SQUASH_RETRY_MS = 60 * 60_000;
 
 async function maybeSquashAfterMove(): Promise<void> {
   const salt = getCachedSalt();
   if (!salt || !isKeyringSalt(salt) || isRotationInFlight() || readPrunedFor() !== salt) return;
-  try { if (localStorage.getItem(SQUASHED_FOR_KEY) === salt) return; } catch { return; }
+  try {
+    if (localStorage.getItem(SQUASHED_FOR_KEY) === salt) return;
+    if (Date.now() < Number(localStorage.getItem(SQUASH_RETRY_AT_KEY) ?? 0)) return;
+  } catch { return; }
   if (isParanoidFlagSet() && !isUnlocked()) return;
   const local = await db.localSettings.get('local');
   const pat = await getSyncPat();
@@ -63,13 +77,22 @@ async function maybeSquashAfterMove(): Promise<void> {
   try {
     if (await getFile(pat, local.githubRepo, ROTATION_MARKER_FILE)) return; // a key change under way: later
     const { squashDefaultBranchOutcome } = await import('./history-compaction');
-    const outcome = await squashDefaultBranchOutcome(pat, local.githubRepo);
-    if (outcome === 'raced') return; // next sync
+    // Under the sync lock: this tab's own next push cannot land between the
+    // squash's last read of the branch and its forced move.
+    const squash = () => squashDefaultBranchOutcome(pat, local.githubRepo!);
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    const outcome = locks ? await locks.request(SYNC_LOCK_NAME, squash) : await squash();
+    if (outcome === 'raced') { holdSquashRetry(); return; }
     if (outcome === 'squashed') await db.syncMeta.update('sync-meta', { lastMainSquashAt: Date.now(), mainSquashFailedAt: undefined });
-    try { localStorage.setItem(SQUASHED_FOR_KEY, salt); } catch { /* next sync tries again */ }
+    try { localStorage.setItem(SQUASHED_FOR_KEY, salt); localStorage.removeItem(SQUASH_RETRY_AT_KEY); } catch { /* next sync tries again */ }
   } catch (err) {
+    holdSquashRetry();
     recordError('cryptoMigration.historySquash', err);
   }
+}
+
+function holdSquashRetry(): void {
+  try { localStorage.setItem(SQUASH_RETRY_AT_KEY, String(Date.now() + SQUASH_RETRY_MS)); } catch { /* every sync then */ }
 }
 
 // Once per repository key on each device: the registry's unusable entries go

@@ -86,6 +86,29 @@ describe('uploads', () => {
     expect(small.length).toBe(sealedBlobLength(10));
     expect(larger.length).toBe(small.length);
   });
+
+  it('an upload whose reply was lost after it landed is not reported as failed; someone else\'s bytes there still are', async () => {
+    const gitSha = async (b: Uint8Array) => {
+      const head = new TextEncoder().encode(`blob ${b.length}\0`);
+      const d = new Uint8Array(await crypto.subtle.digest('SHA-1', new Uint8Array([...head, ...b])));
+      return Array.from(d, (x) => x.toString(16).padStart(2, '0')).join('');
+    };
+    const real = fakeRepo.api.putBinaryFile;
+    let sent: Uint8Array | null = null;
+    vi.spyOn(fakeRepo.api, 'putBinaryFile').mockImplementationOnce(async (...a: Parameters<typeof real>) => {
+      await real(...a);
+      sent = a[3];
+      throw new Error('CONFLICT');
+    });
+    vi.spyOn(fakeRepo.api, 'getFileSha').mockImplementationOnce(async () => gitSha(sent!));
+    await uploadSharedBlob('landed', bytes(10));
+    expect(fakeRepo.readBytes(blobPath('landed'), BLOB_BRANCH)).not.toBeNull();
+
+    vi.spyOn(fakeRepo.api, 'putBinaryFile').mockRejectedValueOnce(new Error('CONFLICT'));
+    vi.spyOn(fakeRepo.api, 'getFileSha').mockResolvedValueOnce('0'.repeat(40));
+    await expect(uploadSharedBlob('taken', bytes(10))).rejects.toThrow('CONFLICT');
+    vi.restoreAllMocks();
+  });
 });
 
 describe('download time budget', () => {

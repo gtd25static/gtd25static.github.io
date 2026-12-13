@@ -59,11 +59,13 @@ const SECONDARY_LIMIT_WAIT_MS = 60_000;
 // the sha they replace (a repeat of one that did land meets a 409, the
 // "CONFLICT" every caller already re-reads and resolves; a delete that did
 // land meets a 404, accepted), and Git Data writes are content-addressed (the
-// same blob, tree or commit again) or set a ref to the same commit. Not
+// same blob, tree or commit again) or fast-forward a ref (a forced ref move is
+// the exception: see updateRef). Not
 // retried: 4xx (the request itself is the problem), rate limits (their own
 // handling, below), a caller's abort, keepalive requests (the page is going).
 const RETRY_DELAYS_MS = [400, 1500];
 const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
+const LARGE_BODY = 1024 * 1024;
 
 function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -90,6 +92,9 @@ async function apiFetch(
     } catch (err) {
       // A caller's abort, a rate limit, or out of tries: as it was.
       if (last || signal?.aborted || err instanceof RateLimitError) throw err;
+      // A large upload that ran out of time would only run out again: sent once
+      // (three times was ~3× the mobile data and minutes holding the blob lock).
+      if (err instanceof Error && err.name === 'TimeoutError' && typeof options?.body === 'string' && options.body.length > LARGE_BODY) throw err;
       // Otherwise a network failure (TypeError) or this request's own timeout.
     }
     await sleepUnlessAborted(RETRY_DELAYS_MS[attempt], signal);
@@ -529,11 +534,30 @@ export async function deleteRef(pat: string, repo: string, branch: string, signa
 }
 
 export async function updateRef(pat: string, repo: string, branch: string, sha: string, force: boolean, signal?: AbortSignal): Promise<void> {
-  const resp = await apiFetch(pat, gitUrl(repo, `git/refs/heads/${encodeURIComponent(branch)}`), {
-    method: 'PATCH',
-    body: JSON.stringify({ sha, force }),
-  }, signal);
-  if (!resp.ok) throw new Error(`GitHub API error (updateRef ${branch}): ${resp.status}`);
+  const url = gitUrl(repo, `git/refs/heads/${encodeURIComponent(branch)}`);
+  const init: RequestInit = { method: 'PATCH', body: JSON.stringify({ sha, force }) };
+  if (!force) {
+    // A fast-forward: repeating one that landed moves nothing, so the usual retry is safe.
+    const resp = await apiFetch(pat, url, init, signal);
+    if (!resp.ok) throw new Error(`GitHub API error (updateRef ${branch}): ${resp.status}`);
+    return;
+  }
+  // A FORCED move is never sent twice. If the first one landed with its reply
+  // lost, another device may have pushed on top of it since, and a repeat would
+  // move the branch back over that push — losing it. After an unclear failure the
+  // branch is read instead: on `sha`, the move happened; anything else, it failed
+  // (the caller's next attempt starts from a fresh read).
+  let status: number | string = 'network';
+  try {
+    const resp = await apiFetchOnce(pat, url, init, signal);
+    if (resp.ok) return;
+    if (!TRANSIENT_STATUS.has(resp.status)) throw new Error(`GitHub API error (updateRef ${branch}): ${resp.status}`);
+    status = resp.status;
+  } catch (err) {
+    if (signal?.aborted || err instanceof RateLimitError || (err instanceof Error && err.message.startsWith('GitHub API error (updateRef'))) throw err;
+  }
+  if ((await getRef(pat, repo, branch, signal)) === sha) return;
+  throw new Error(`GitHub API error (updateRef ${branch}): ${status}`);
 }
 
 export async function getCommit(pat: string, repo: string, sha: string, signal?: AbortSignal): Promise<{ treeSha: string; parents: string[] }> {
