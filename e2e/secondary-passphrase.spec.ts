@@ -298,11 +298,13 @@ async function checkInSettings(page: Page, passphrase: string): Promise<string> 
   const section = dialog.getByRole('heading', { name: 'Secondary passphrase', exact: true }).locator('..');
   await section.getByLabel('Passphrase to check', { exact: true }).fill(passphrase);
   await section.getByRole('button', { name: 'Check', exact: true }).click();
+  // Done when the field is cleared (right after the answer is shown). Only then
+  // is the newest answer this one: the previous answer's toast may still be up —
+  // with Argon2id off the main thread the page keeps painting while it derives.
+  await expect(section.getByLabel('Passphrase to check', { exact: true }), 'the typed passphrase is cleared').toHaveValue('', { timeout: 90_000 });
   const answer = page.getByText(/^(This is the secondary passphrase|This is your main passphrase|This passphrase doesn't open this vault)/);
-  await expect(answer.last()).toBeVisible({ timeout: 90_000 });
-  const text = (await answer.last().innerText()).trim();
-  await expect(section.getByLabel('Passphrase to check', { exact: true }), 'the typed passphrase is cleared').toHaveValue('');
-  return text;
+  await expect(answer.last()).toBeVisible();
+  return (await answer.last().innerText()).trim();
 }
 
 /** The raw on-disk IndexedDB of the app (ciphertext and all), for a byte-level before/after comparison. */
@@ -313,6 +315,11 @@ async function rawAppDatabase(page: Page): Promise<unknown> {
 test('H: checking passphrases in Settings changes nothing, and both still work afterwards', async ({ page }) => {
   await paranoidDeviceWithSecondary(page);
   const realIds = await contentRowIds(page);
+  // The boot-time safety backup (written a few seconds after the app opens) is
+  // not the check's doing: wait for it, so the comparison below sees only what
+  // the checks could change.
+  await expect.poll(async () => ((await rawAppDatabase(page)) as { localBackups?: { keys?: unknown[] } }).localBackups?.keys?.length ?? 0,
+    { timeout: 30_000 }).toBeGreaterThan(0);
   const diskBefore = await rawAppDatabase(page);
   expect(diskBefore, 'the dump sees the vault and the content').toMatchObject({ vault: expect.anything(), tasks: expect.anything() });
 
