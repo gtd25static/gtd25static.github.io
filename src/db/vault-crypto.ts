@@ -73,15 +73,6 @@ export function generateDek(): Promise<CryptoKey> {
   return crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
 }
 
-export async function exportDekRaw(dek: CryptoKey): Promise<string> {
-  const raw = await crypto.subtle.exportKey('raw', dek);
-  return bytesToBase64(new Uint8Array(raw));
-}
-
-export function importDekRaw(rawBase64: string): Promise<CryptoKey> {
-  return importDekBytes(base64ToBytes(rawBase64));
-}
-
 function importDekBytes(raw: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', raw as BufferSource, 'AES-GCM', true, ['encrypt', 'decrypt']);
 }

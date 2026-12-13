@@ -3,9 +3,12 @@ vi.setConfig({ testTimeout: 20_000 });
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { deriveVaultKek, type KdfParams } from '../../db/vault-kdf';
-import { wrapDek, unwrapDek, generateDek, exportDekRaw } from '../../db/vault-crypto';
+import { wrapDek, unwrapDek, generateDek } from '../../db/vault-crypto';
 import { generateSalt } from '../../sync/crypto';
 import { enableParanoid, __resetVaultStateForTests } from '../../db/vault';
+
+/** The DEK's raw bytes, base64 — to compare two keys. */
+const exportDekRaw = async (k: CryptoKey) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('raw', k))));
 
 const ARGON: { algo: 'argon2id'; memKiB: number; iterations: number; parallelism: number } =
   { algo: 'argon2id', memKiB: 1024, iterations: 1, parallelism: 1 };

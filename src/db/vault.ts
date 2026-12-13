@@ -1167,11 +1167,6 @@ export async function getStagedRukRaw(): Promise<Uint8Array | null> {
   return b64decode(await decryptBlob(currentDek, vault.rukNextWrappedByDek, ctx('ruk-by-dek', 'next')));
 }
 
-/** A staged RUK nobody received: drop it. */
-export async function discardNextRuk(): Promise<void> {
-  await writeRukState({ dekWrappedByRukNext: undefined, rukNextWrappedByDek: undefined }, { next: null });
-}
-
 /** Every approver has the staged RUK: make it THE remote-unlock key (one write). */
 export async function promoteNextRuk(rukRaw: Uint8Array): Promise<void> {
   if (!currentDek) throw new Error('Unlock the vault before changing remote unlock');

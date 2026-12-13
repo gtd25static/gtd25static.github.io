@@ -1,10 +1,13 @@
 import { vi } from 'vitest';
 vi.setConfig({ testTimeout: 20_000 });
 import {
-  generateDek, exportDekRaw, wrapDek, unwrapDek, importKekFromBytes, generateGarbageSlot, isLegacyWrap,
+  generateDek, wrapDek, unwrapDek, importKekFromBytes, generateGarbageSlot, isLegacyWrap,
 } from '../../db/vault-crypto';
 import { deriveKey, generateSyncSalt, createVerifier, checkVerifier } from '../../sync/crypto';
 import { wrapDekUnbound } from '../helpers/legacy-wraps';
+
+/** The DEK's raw bytes, base64 — to compare two keys. */
+const exportDekRaw = async (k: CryptoKey) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('raw', k))));
 
 describe('vault-crypto: DEK wrap/unwrap', () => {
   it('wraps with a passphrase KEK and unwraps to the same DEK', async () => {

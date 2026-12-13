@@ -86,7 +86,7 @@ export class Tally {
 // --- This device ---
 
 /** Visit raw rows one at a time (a store of large values, like cached files, is never loaded whole). */
-export async function eachRawRow(table: string, visit: (row: Record<string, unknown>) => void): Promise<void> {
+async function eachRawRow(table: string, visit: (row: Record<string, unknown>) => void): Promise<void> {
   const idb = db.backendDB();
   if (!idb.objectStoreNames.contains(table)) return;
   await new Promise<void>((resolve, reject) => {
