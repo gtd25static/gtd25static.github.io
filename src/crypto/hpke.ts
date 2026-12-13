@@ -91,7 +91,8 @@ async function extractAndExpand(dhBytes: Uint8Array, kemContext: Uint8Array): Pr
 export interface EphemeralKeyPair { privateKey: CryptoKey; publicBytes: Uint8Array }
 
 async function generateEphemeral(): Promise<EphemeralKeyPair> {
-  const pair = await crypto.subtle.generateKey(ECDH, true, ['deriveBits']) as CryptoKeyPair;
+  // Not extractable: only the public half is exported (always allowed).
+  const pair = await crypto.subtle.generateKey(ECDH, false, ['deriveBits']) as CryptoKeyPair;
   return { privateKey: pair.privateKey, publicBytes: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)) };
 }
 

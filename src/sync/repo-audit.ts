@@ -62,9 +62,16 @@ function auditRegistry(t: Tally, json: string): void {
   }
 }
 
-/** Remote-unlock files hold ECIES blobs (P-256) until the HPKE update: counted as legacy. */
+/**
+ * Remote-unlock files: an ECIES blob (P-256, older builds) is legacy, an HPKE
+ * blob (RFC 9180 suite named in it) current; an answer's sealed key is judged
+ * as any ciphertext.
+ */
 function auditRemoteUnlockFile(t: Tally, json: string): void {
-  if (json.includes('"epk"')) { t.add('remote unlock exchanges', 'legacy'); return; }
+  const epk = (json.match(/"epk"/g) ?? []).length;
+  const hpke = (json.match(/"suite":"p256-sha256-aes128gcm"/g) ?? []).length;
+  for (let i = 0; i < epk; i++) t.add('remote unlock exchanges', 'legacy');
+  for (let i = 0; i < hpke; i++) t.add('remote unlock exchanges', 'v2');
   try { t.add('remote unlock exchanges', classifyText((JSON.parse(json) as { respBlob?: unknown }).respBlob)); } catch { /* not ours */ }
 }
 

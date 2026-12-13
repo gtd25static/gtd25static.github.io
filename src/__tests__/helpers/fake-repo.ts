@@ -165,7 +165,13 @@ class FakeRepo {
       const sha = this.sha(path, branch);
       return sha ? { data: this.readText(path, branch)!, sha } : null;
     },
-    getFileConditional: async () => { throw new Error('fake repo: getFileConditional not modelled'); },
+    // The ETag is the blob sha: unchanged content answers 'unchanged', as a 304 does.
+    getFileConditional: async (_pat: string, _repo: string, path: string, etag?: string | null) => {
+      const sha = this.sha(path, DEFAULT_BRANCH);
+      if (!sha) return { status: 'absent' as const };
+      if (etag && etag === sha) return { status: 'unchanged' as const, etag };
+      return { status: 'ok' as const, data: this.readText(path)!, sha, etag: sha };
+    },
     putFile: async (
       _pat: string, _repo: string, path: string, content: string, sha?: string, _signal?: AbortSignal,
       options?: { branch?: string },

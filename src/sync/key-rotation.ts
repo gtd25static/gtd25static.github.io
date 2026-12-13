@@ -51,6 +51,7 @@ import {
 import { syncNow, forcePushHoldingLock, endSyncSession, rekeyRemoteChangelog, SYNC_LOCK_NAME, SNAPSHOT_FILE, ROTATION_MARKER_FILE } from './sync-engine';
 import { isCompatibleVersion } from './version';
 import { isKeyringSalt } from '../crypto/keys';
+import { rotationStarted, rotationEnded } from './rotation-state';
 import { hasPendingEntries } from './change-log';
 import {
   getSyncPat, rememberSyncPassword, forgetSyncPassword,
@@ -142,23 +143,18 @@ export interface RotateOptions {
   moveOnly?: boolean;
 }
 
-// A rotation running in this tab (the automatic move must not start beside one).
-let rotationsInFlight = 0;
-
-export function isRotationInFlight(): boolean {
-  return rotationsInFlight > 0;
-}
+export { isRotationInFlight } from './rotation-state';
 
 export async function rotateSyncKey(
   newPassword: string,
   onProgress: (progress: RotationProgress) => void = () => {},
   options: RotateOptions = {},
 ): Promise<RotationResult> {
-  rotationsInFlight++;
+  rotationStarted();
   try {
     return await rotateSyncKeyNow(newPassword, onProgress, options);
   } finally {
-    rotationsInFlight--;
+    rotationEnded();
   }
 }
 

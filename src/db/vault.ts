@@ -23,7 +23,7 @@ import { encryptAllAtRest, decryptAllAtRest, countUnreadableAtRest, rewriteLegac
 import { withSyncLock } from '../sync/sync-lock';
 import { inCriticalSection } from '../lib/critical-section';
 import { registerPrfCredential, getPrfOutput } from '../sync/webauthn-prf';
-import { b64encode, b64decode } from '../sync/remote-unlock-crypto';
+import { b64encode, b64decode, requestPskFromRuk } from '../sync/remote-unlock-crypto';
 import { PARANOID_FLAG, isParanoidFlagSet } from './paranoid-flag';
 import { recordError } from '../lib/diagnostics';
 import { recordUnlockAttempt, type UnlockMethod } from '../lib/unlock-audit';
@@ -499,6 +499,7 @@ async function completeDisable(): Promise<void> {
     encryptionPassword: restored?.syncPassword,
     previousEncryptionPassword: restored?.previousSyncPassword,
     previousEncryptionSalt: restored?.previousSyncSalt,
+    remoteUnlockRequestPsk: undefined, // remote unlock goes with Paranoid Mode
   });
   // Lower the flag BEFORE the vault goes, then decrypt once more. Without the
   // flag no tab has an at-rest key (vault-middleware), so nothing is encrypted
@@ -1187,6 +1188,38 @@ export async function removeSecurityKey(credentialId?: string): Promise<void> {
 
 // --- Remote unlock (DEK wrapped by a remote-unlock key held by trusted devices) ---
 
+/**
+ * Keep the psk this device seals its unlock requests with (LocalSettings.
+ * remoteUnlockRequestPsk) in step with the remote-unlock key it derives from:
+ * set for `slot` from `ruk`, or dropped when `ruk` is null.
+ */
+async function writeRukState(vaultPatch: Partial<Vault>, psk: { current?: Uint8Array | null; next?: Uint8Array | null }): Promise<void> {
+  // Derived before the transaction (no crypto inside one: Safari), written in
+  // the SAME one as the wraps: a crash between them used to leave a psk that
+  // did not match the key the approvers hold.
+  const local = await db.localSettings.get('local');
+  const derived: { current?: string | null; next?: string | null } = {};
+  for (const slot of ['current', 'next'] as const) {
+    const ruk = psk[slot];
+    if (ruk === undefined) continue;
+    if (ruk === null) { derived[slot] = null; continue; }
+    if (!local?.deviceId) continue; // no id to bind it to: left as it is
+    const bytes = await requestPskFromRuk(ruk, local.deviceId);
+    derived[slot] = b64encode(bytes);
+    bytes.fill(0);
+  }
+  await db.transaction('rw', db.vault, db.localSettings, async () => {
+    await db.vault.update('vault', vaultPatch);
+    const cur = (await db.localSettings.get('local'))?.remoteUnlockRequestPsk ?? {};
+    const next: { current?: string; next?: string } = { ...cur };
+    for (const slot of ['current', 'next'] as const) {
+      if (derived[slot] === null) delete next[slot];
+      else if (derived[slot] !== undefined) next[slot] = derived[slot]!;
+    }
+    await db.localSettings.update('local', { remoteUnlockRequestPsk: next.current || next.next ? next : undefined });
+  });
+}
+
 /** Wrap the live DEK with a 32-byte RUK and persist it (both directions, so the RUK
  *  can be recovered while unlocked to add more approvers). Requires the vault unlocked. */
 export async function wrapDekWithRuk(rukRaw: Uint8Array): Promise<void> {
@@ -1194,7 +1227,7 @@ export async function wrapDekWithRuk(rukRaw: Uint8Array): Promise<void> {
   const kek = await importKekFromBytes(rukRaw);
   const dekWrappedByRuk = await wrapDek(kek, currentDek, 'ruk');
   const rukWrappedByDek = await encryptBlob(currentDek, b64encode(rukRaw), ctx('ruk-by-dek', 'current'));
-  await db.vault.update('vault', { dekWrappedByRuk, rukWrappedByDek });
+  await writeRukState({ dekWrappedByRuk, rukWrappedByDek }, { current: rukRaw });
 }
 
 /**
@@ -1205,10 +1238,10 @@ export async function wrapDekWithRuk(rukRaw: Uint8Array): Promise<void> {
 export async function stageNextRuk(rukRaw: Uint8Array): Promise<void> {
   if (!currentDek) throw new Error('Unlock the vault before changing remote unlock');
   const kek = await importKekFromBytes(rukRaw);
-  await db.vault.update('vault', {
+  await writeRukState({
     dekWrappedByRukNext: await wrapDek(kek, currentDek, 'ruk-next'),
     rukNextWrappedByDek: await encryptBlob(currentDek, b64encode(rukRaw), ctx('ruk-by-dek', 'next')),
-  });
+  }, { next: rukRaw });
 }
 
 /** The staged RUK, when one is staged (an interrupted hand-out), or null. */
@@ -1221,19 +1254,19 @@ export async function getStagedRukRaw(): Promise<Uint8Array | null> {
 
 /** A staged RUK nobody received: drop it. */
 export async function discardNextRuk(): Promise<void> {
-  await db.vault.update('vault', { dekWrappedByRukNext: undefined, rukNextWrappedByDek: undefined });
+  await writeRukState({ dekWrappedByRukNext: undefined, rukNextWrappedByDek: undefined }, { next: null });
 }
 
 /** Every approver has the staged RUK: make it THE remote-unlock key (one write). */
 export async function promoteNextRuk(rukRaw: Uint8Array): Promise<void> {
   if (!currentDek) throw new Error('Unlock the vault before changing remote unlock');
   const kek = await importKekFromBytes(rukRaw);
-  await db.vault.update('vault', {
+  await writeRukState({
     dekWrappedByRuk: await wrapDek(kek, currentDek, 'ruk'),
     rukWrappedByDek: await encryptBlob(currentDek, b64encode(rukRaw), ctx('ruk-by-dek', 'current')),
     dekWrappedByRukNext: undefined,
     rukNextWrappedByDek: undefined,
-  });
+  }, { current: rukRaw, next: null });
 }
 
 /** Recover the raw RUK (requires the vault unlocked + remote unlock enrolled), or null. */
@@ -1322,6 +1355,7 @@ export async function clearRemoteUnlock(): Promise<void> {
     dekWrappedByRuk: undefined, rukWrappedByDek: undefined, dekWrappedByRukNext: undefined, rukNextWrappedByDek: undefined,
     remoteUnlock: undefined,
   });
+  await patchLocalSettings({ remoteUnlockRequestPsk: undefined });
 }
 
 /**

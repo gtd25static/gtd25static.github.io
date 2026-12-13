@@ -21,6 +21,9 @@ vi.mock('../../sync/github-api', async (importOriginal) => {
   };
 });
 
+// The key in use, and the one each backup is handed (the same, unless a test says otherwise).
+const keys = vi.hoisted(() => ({ cached: {} as CryptoKey }));
+
 // Mock crypto (partial)
 vi.mock('../../sync/crypto', () => ({
   getCachedSalt: vi.fn(() => 'test-salt'),
@@ -36,7 +39,7 @@ vi.mock('../../sync/crypto', () => ({
   encryptChangeEntries: vi.fn((_, entries) => Promise.resolve(entries)),
   decryptChangeEntries: vi.fn((_, entries) => Promise.resolve(entries)),
   hasEncryptionKey: vi.fn(() => true),
-  getCachedEncryptionKey: vi.fn(() => 'mock-key'),
+  getCachedEncryptionKey: vi.fn(() => keys.cached),
   cacheEncryptionKey: vi.fn(),
   clearEncryptionKey: vi.fn(),
   checkVerifier: vi.fn(() => Promise.resolve(true)),
@@ -74,8 +77,34 @@ afterEach(() => {
 });
 
 function mockEncKey(): CryptoKey {
-  return {} as CryptoKey;
+  return keys.cached;
 }
+
+describe('maybeCreateBackups — never under a key no longer in use', () => {
+  it('writes nothing when the key it was handed is not the one in use any more (a key change started after the sync)', async () => {
+    mockGetFile.mockResolvedValue(null);
+    await maybeCreateBackups('pat', 'repo', {} as CryptoKey); // the old key, captured by the sync
+    expect(mockPutFile).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing while a key change runs in this tab', async () => {
+    mockGetFile.mockResolvedValue(null);
+    const { rotationStarted, rotationEnded } = await import('../../sync/rotation-state');
+    rotationStarted();
+    try {
+      await maybeCreateBackups('pat', 'repo', mockEncKey());
+    } finally {
+      rotationEnded();
+    }
+    expect(mockPutFile).not.toHaveBeenCalled();
+  });
+
+  it('control: writes with the key in use', async () => {
+    mockGetFile.mockResolvedValue(null);
+    await maybeCreateBackups('pat', 'repo', mockEncKey());
+    expect(mockPutFile).toHaveBeenCalled();
+  });
+});
 
 describe('maybeCreateBackups — gate', () => {
   it('skips when checked < 15 min ago', async () => {

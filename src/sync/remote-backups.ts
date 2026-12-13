@@ -4,12 +4,14 @@ import {
   encryptSyncData,
   decryptSyncData,
   getCachedSalt,
+  getCachedEncryptionKey,
   createVerifier,
   checkVerifier,
 } from './crypto';
 import { getLocalSnapshot, remoteKeyIsCurrent } from './sync-engine';
 import { SYNC_VERSION } from './version';
 import { recordError } from '../lib/diagnostics';
+import { isRotationInFlight } from './rotation-state';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
 import type { SyncData } from '../db/models';
 
@@ -137,6 +139,13 @@ export async function maybeCreateBackups(
     recordError('sync.backup.keyChanging', new Error('Remote backups skipped: the sync password is changing (or a change was left unfinished)'));
     return;
   }
+  // And the key this backup was handed (the sync's, captured when it ended) must
+  // still be the one in use, with no key change running in this tab: one that
+  // started meanwhile (the automatic move starts right after a sync) left tiers
+  // encrypted under the old key and labelled with the new salt — unreadable,
+  // and in the old format. Checked again before every write below.
+  const stillCurrent = () => getCachedEncryptionKey() === encKey && !isRotationInFlight();
+  if (!stillCurrent()) return;
 
   // A tier whose file holds what this device would write now (nothing changed
   // since it wrote it) is left as it is: each rewrite of the same data added a
@@ -162,6 +171,7 @@ export async function maybeCreateBackups(
   // One tier at a time: GitHub documents that concurrent writes to one branch
   // conflict, and the parallel PUTs made the tiers collide with each other.
   for (const { tier, sha } of changed) {
+    if (!stillCurrent()) return;
     try {
       const backupData: SyncData & { backedUpAt: number } = {
         ...encrypted,

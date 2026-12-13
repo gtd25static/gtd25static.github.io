@@ -2202,7 +2202,7 @@ async function runSync(manual = false, pushLimit?: number): Promise<number> {
     // current format (crypto-migration.ts) — after this sync has released its
     // lock, since the move syncs and takes the lock itself.
     setTimeout(() => {
-      import('./crypto-migration').then((m) => m.maybeMigrateRepository()).catch((err) => {
+      import('./crypto-migration').then((m) => m.afterSync()).catch((err) => {
         recordError('sync.cryptoMigration', err);
       });
     }, 0);

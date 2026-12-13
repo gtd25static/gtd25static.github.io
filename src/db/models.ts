@@ -439,6 +439,13 @@ export interface LocalSettings {
   // identity keypairs (P-256). Plaintext: the ECDSA private key must sign unlock
   // requests while the vault is LOCKED, and it unlocks nothing on its own.
   deviceIdentity?: DeviceIdentity;
+  // Protected device: the pre-shared key its LOCKED self seals unlock requests
+  // with (HPKE psk mode), derived from the remote-unlock key — current and, while
+  // a new key is being handed out, the staged one. Plaintext like the identity
+  // key beside it: it opens a request only with an approver's private key (for a
+  // disk thief no weaker than ECIES); without the disk, a recording of the
+  // repository stays closed even to whoever breaks P-256.
+  remoteUnlockRequestPsk?: { current?: string; next?: string };
   deviceName?: string;                  // friendly name shown to approvers
   // Approver side: this (Paranoid-OFF) device can approve/wipe these protected
   // devices. RUK + the protected device's verify key + name, keyed by its deviceId.
@@ -476,6 +483,9 @@ export interface RemoteApproverInfo {
   // In a protected device's approver list only (under its seal): when this device
   // made it an approver. A wipe command signed before then is a leftover, not an order.
   addedAt?: number;
+  // What its build speaks (from its registry entry, sealed): 'hpke1' = remote-unlock
+  // messages in HPKE (sync/remote-unlock-crypto). Absent: an older build, ECIES only.
+  caps?: string[];
 }
 
 // One enrolled FIDO2/PRF authenticator (a YubiKey, or a phone over hybrid

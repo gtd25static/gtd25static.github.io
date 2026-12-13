@@ -156,6 +156,8 @@ export async function reinitVaultWithPlaceholders(vault: Vault, realDek: CryptoK
         remoteApproverFor: undefined,
         deviceId: newId(),
         deviceIdentity: undefined,
+        // Derived from the real vault's remote-unlock key: a trace of it.
+        remoteUnlockRequestPsk: undefined,
         // Every entry kept, as a passphrase one (a security key or remote unlock
         // can't have happened on a vault that has neither). Dropping them shifted
         // "the previous unlock" back to an old passphrase one, so an old typo could

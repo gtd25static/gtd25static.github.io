@@ -54,7 +54,7 @@ function cannotAnswerText(u: UndeliverableRequest): string {
     case 'not-for-this-device':
       return `${name} asked to unlock, but not this device: it is no longer one of its trusted devices. Unlock it another way, then add this device again in its Settings → Security.`;
     case 'undecryptable':
-      return `${name} asked to unlock with an older key of this device, so this device cannot answer. Unlock it another way, then add this device again in its Settings → Security.`;
+      return `${name} asked to unlock, but this device cannot read the request: it does not hold ${name}'s current key yet (it is picked up on the next check — try again in a minute) or holds an older one. If it keeps happening, unlock it another way, then add this device again in its Settings → Security.`;
     case 'bad-signature':
       return `An unlock request for ${name} is not signed by the key this device knows for it. If ${name} was set up again, add this device again from its Settings; if not, someone else wrote it — its key may be out.`;
     case 'dated-ahead': {

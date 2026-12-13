@@ -11,6 +11,7 @@
 // be injected or substituted.
 
 import { deriveSyncKeyring, isKeyringSalt, keyringOf } from '../crypto/keys';
+import { hpkeOpen, hpkeSeal, serializePublicJwk, MODE_BASE, MODE_PSK } from '../crypto/hpke';
 import { markLegacyWriteKey } from './crypto';
 
 // --- base64 helpers (mirror src/db/vault-crypto.ts) ---
@@ -230,3 +231,57 @@ export function registryEntryBytes(e: {
 }
 
 export { bytesToBase64 as b64encode, base64ToBytes as b64decode };
+
+// --- HPKE (RFC 9180; replaces the ECIES above for devices that support it) ---
+//
+// Suite DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-128-GCM (crypto/hpke.ts),
+// named in every blob so a later KEM (ML-KEM, once WebCrypto has it) is a new
+// suite string. Two pre-shared secrets keep a recording of the repository
+// useless to whoever later breaks P-256:
+//  - invites (the protected device is unlocked): a subkey of the sync keyring —
+//    the sync password, which approvers hold too;
+//  - unlock requests (the protected device is LOCKED and has no sync password):
+//    a secret derived from the remote-unlock key itself, which the approver
+//    holds and the protected device keeps beside its identity key.
+
+
+export const HPKE_SUITE = 'p256-sha256-aes128gcm';
+/** What a build that speaks HPKE says in its registry entry. */
+export const CAP_HPKE = 'hpke1';
+
+export interface HpkeBlob { suite: typeof HPKE_SUITE; mode: 0 | 1; enc: string; ct: string }
+
+export function isHpkeBlob(v: unknown): v is HpkeBlob {
+  const b = v as Partial<HpkeBlob> | null;
+  return !!b && b.suite === HPKE_SUITE && (b.mode === 0 || b.mode === 1) && typeof b.enc === 'string' && typeof b.ct === 'string';
+}
+
+export async function hpkeSealTo(
+  recipientEcdhPubJwk: JsonWebKey, plaintext: Uint8Array, info: Uint8Array, psk?: { psk: Uint8Array; id: string },
+): Promise<HpkeBlob> {
+  const { enc, ct } = await hpkeSeal(serializePublicJwk(recipientEcdhPubJwk), plaintext, {
+    mode: psk ? MODE_PSK : MODE_BASE, info, aad: new Uint8Array(0), ...(psk ? { psk: psk.psk, pskId: utf8.encode(psk.id) } : {}),
+  });
+  return { suite: HPKE_SUITE, mode: psk ? 1 : 0, enc: bytesToBase64(enc), ct: bytesToBase64(ct) };
+}
+
+/** Open an HPKE blob with this device's identity key. A psk-mode blob needs the psk; base-mode refuses one. */
+export async function hpkeOpenWith(
+  recipientEcdhPrivJwk: JsonWebKey, recipientEcdhPubJwk: JsonWebKey, blob: HpkeBlob, info: Uint8Array, psk?: { psk: Uint8Array; id: string },
+): Promise<Uint8Array> {
+  if ((blob.mode === 1) !== !!psk) throw new Error('HPKE: pre-shared key mismatch');
+  const priv = await crypto.subtle.importKey('jwk', recipientEcdhPrivJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  return hpkeOpen(priv, serializePublicJwk(recipientEcdhPubJwk), base64ToBytes(blob.enc), base64ToBytes(blob.ct), {
+    mode: blob.mode === 1 ? MODE_PSK : MODE_BASE, info, aad: new Uint8Array(0), ...(psk ? { psk: psk.psk, pskId: utf8.encode(psk.id) } : {}),
+  });
+}
+
+/** The psk of unlock requests: HKDF-SHA256 of the remote-unlock key, bound to the protected device. */
+export async function requestPskFromRuk(ruk: Uint8Array, protectedDeviceId: string): Promise<Uint8Array> {
+  const base = await crypto.subtle.importKey('raw', ruk as BufferSource, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt: utf8.encode('gtd25-remote-unlock-request-psk-v1') as BufferSource, info: utf8.encode(protectedDeviceId) as BufferSource },
+    base,
+    256,
+  ));
+}

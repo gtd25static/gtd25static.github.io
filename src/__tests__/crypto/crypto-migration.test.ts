@@ -51,12 +51,24 @@ async function becomeLaptop(): Promise<void> {
 let prompts: string[] = [];
 const onPrompt = (salt: string) => { prompts.push(salt); };
 
+/** The repository move, run explicitly (the automatic trigger stays off). */
+async function move(now?: number, opts?: { manual?: boolean }): Promise<boolean> {
+  __enableCryptoMigrationForTests(true);
+  try {
+    return await maybeMigrateRepository(now, opts);
+  } finally {
+    __enableCryptoMigrationForTests(false);
+  }
+}
+
 beforeEach(async () => {
   fakeRepo.reset();
   loadLegacyRepo();
   installWebAuthnMock();
   __resetCryptoMigrationForTests();
-  __enableCryptoMigrationForTests(true);
+  // Off: a sync would otherwise run moves (and the remote-unlock upgrade) in the
+  // background (afterSync); each test runs them explicitly, through `move()`.
+  __enableCryptoMigrationForTests(false);
   prompts = [];
   onEncryptionPasswordNeeded(onPrompt);
 });
@@ -79,7 +91,7 @@ describe('moving the bae7227 repository to the current format', () => {
 
     const kinds: string[] = [];
     const off = subscribeCryptoMigration(() => { const p = getCryptoMigrationProgress(); if (p) kinds.push(p.kind === 'repository' ? p.rotation.phase : p.kind); });
-    expect(await maybeMigrateRepository()).toBe(true);
+    expect(await move()).toBe(true);
     off();
     expect(kinds).toEqual(expect.arrayContaining(['syncing', 'files', 'snapshot', 'backups', 'registry', 'history']));
     expect(getCryptoMigrationProgress()).toBeNull();
@@ -101,8 +113,7 @@ describe('moving the bae7227 repository to the current format', () => {
 
     // Running again is a no-op.
     __resetCryptoMigrationForTests();
-    __enableCryptoMigrationForTests(true);
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
 
     // For the cross-version check run from a bae7227 worktree (see that test).
     if (process.env.MIGRATED_REPO_OUT) (await import('node:fs')).writeFileSync(process.env.MIGRATED_REPO_OUT, fakeRepo.dump());
@@ -136,10 +147,10 @@ describe('moving the bae7227 repository to the current format', () => {
 
   it('does not run while the Paranoid vault is locked, nor without the stored password', async () => {
     await becomeLaptop();
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     await becomePhone();
     await db.localSettings.update('local', { encryptionPassword: undefined });
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     expect(isKeyringSalt((JSON.parse(fakeRepo.readText(SNAPSHOT_FILE)!) as SyncData).encryptionSalt!)).toBe(false);
   });
 });

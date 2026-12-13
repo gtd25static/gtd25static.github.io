@@ -178,6 +178,12 @@ describe('the secondary passphrase on the first unlock after the update', () => 
     expect((await db.localSettings.get('local'))?.atRestFormat).toBe(2);
   });
 
+  it('leaves no request psk behind (it derives from the real remote-unlock key)', async () => {
+    await db.localSettings.update('local', { remoteUnlockRequestPsk: { current: 'AAAA' } });
+    expect(await vault.unlockWithPassphrase(X.secondary)).toBe(true);
+    expect((await db.localSettings.get('local'))?.remoteUnlockRequestPsk).toBeUndefined();
+  });
+
   it('a normal unlock leaves slot 2 exactly as it was', async () => {
     const before = (await db.vault.get('vault'))!.wrappedDek2!;
     expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);

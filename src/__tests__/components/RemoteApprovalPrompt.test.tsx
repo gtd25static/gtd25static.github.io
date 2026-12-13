@@ -77,7 +77,7 @@ it('a request that cannot be answered here says why, with Ignore only', () => {
 });
 
 it.each([
-  [{ problem: 'undecryptable' }, /older key of this device/],
+  [{ problem: 'undecryptable' }, /cannot read the request: it does not hold/],
   [{ problem: 'bad-signature' }, /not signed by the key this device knows for it/],
   [{ problem: 'dated-ahead', aheadMs: 5 * 60_000 }, /dated 5 min ahead of this device's clock/],
   [{ problem: 'dated-ahead', aheadMs: 30 * 24 * 60 * 60_000 }, /not a clock slip: its key is likely out/],

@@ -23,7 +23,8 @@ import { getVaultSecrets, isUnlocked } from '../db/vault';
 import { isKeyringSalt } from '../crypto/keys';
 import { writesV2 } from '../crypto/suites';
 import { getCachedSalt, getCachedEncryptionKey, deriveKey, checkVerifier, createVerifier } from './crypto';
-import { rotateSyncKey, isRotationInFlight } from './key-rotation';
+import { rotateSyncKey } from './key-rotation';
+import { isRotationInFlight } from './rotation-state';
 import { getFile } from './github-api';
 import { ROTATION_MARKER_FILE } from './sync-engine';
 import { getSyncPat, forgetPreviousSyncPassword } from './sync-credentials';
@@ -149,6 +150,17 @@ export async function maybeMigrateRepository(now: number = Date.now(), opts: { m
     repoRunning = false;
     publish(null);
   }
+}
+
+/**
+ * After a sync: the repository move, then — on a Paranoid device with remote
+ * unlock — its move to HPKE (sync/remote-unlock.ts maybeUpgradeRemoteUnlock).
+ */
+export async function afterSync(): Promise<void> {
+  if (!enabled || !writesV2()) return;
+  await maybeMigrateRepository();
+  const { maybeUpgradeRemoteUnlock } = await import('./remote-unlock');
+  await maybeUpgradeRemoteUnlock();
 }
 
 /** Tests only. */

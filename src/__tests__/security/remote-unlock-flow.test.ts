@@ -942,6 +942,7 @@ describe('remote unlock: removing one approver', () => {
     await actAsLaptop();
     const { remaining } = await ru.removeApprover(
       { pat: PAT, repo: REPO, deviceId: LAP, deviceName: 'Work Laptop', macKey }, PHONE2);
+    laptopLocal = await snapshotLocal(); // the request psk follows the rotated key (kept on disk)
 
     expect(remaining).toBe(1);
     expect((await db.vault.get('vault'))?.remoteUnlock?.approvers.map((a) => a.deviceId)).toEqual([PHONE]);
@@ -1482,12 +1483,14 @@ describe('unlock requests that used to fail without a word (reliability review 2
       ...phoneLocal,
       remoteApproverFor: { [LAP]: { ...phoneLocal.remoteApproverFor![LAP], ruk: btoa(String.fromCharCode(...stale)) } },
     });
-    const pending = await ru.readPendingApproval(PAT, REPO, LAP);
-    await ru.approveRemoteUnlock(PAT, REPO, LAP, pending!.requestDigest);
+    // In HPKE the request's psk derives from the remote-unlock key: an approver
+    // holding a stale one cannot read the request at all — and says so, rather
+    // than answering with a key that opens nothing.
+    expect(await ru.readPendingApproval(PAT, REPO, LAP)).toBeNull();
+    const inspected = await ru.inspectPendingRequest(PAT, REPO, LAP);
+    expect(inspected && 'undeliverable' in inspected ? inspected.undeliverable.problem : null).toBe('undecryptable');
 
     await actAsLaptop();
-    const first = await ru.pollRemoteUnlock(PAT, REPO, LAP);
-    expect(first).toMatchObject({ status: 'wrong-key', approverName: 'My Phone' });
     expect(vault.isUnlocked()).toBe(false);
     expect(ru.hasPendingUnlock()).toBe(true); // another trusted device may still approve
   });

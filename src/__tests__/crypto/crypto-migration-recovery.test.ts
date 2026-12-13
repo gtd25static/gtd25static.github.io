@@ -46,12 +46,24 @@ async function otherDeviceEdits(): Promise<ChangeEntry[]> {
   return encryptChangeEntries(oldKey, entries);
 }
 
+/** The repository move, run explicitly (the automatic trigger stays off). */
+async function move(now?: number, opts?: { manual?: boolean }): Promise<boolean> {
+  __enableCryptoMigrationForTests(true);
+  try {
+    return await maybeMigrateRepository(now, opts);
+  } finally {
+    __enableCryptoMigrationForTests(false);
+  }
+}
+
 beforeEach(() => {
   fakeRepo.reset();
   loadLegacyRepo();
   installWebAuthnMock();
   __resetCryptoMigrationForTests();
-  __enableCryptoMigrationForTests(true);
+  // Off: a sync would otherwise run moves (and the remote-unlock upgrade) in the
+  // background (afterSync); each test runs them explicitly, through `move()`.
+  __enableCryptoMigrationForTests(false);
 });
 
 afterEach(() => {
@@ -82,7 +94,7 @@ describe('the move, interrupted or refused', () => {
         throw new Error('network down');
       }
     };
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     networkDown = false;
     fakeRepo.beforeWrite = null;
     expect(failedOnce).toBe(true);
@@ -102,7 +114,7 @@ describe('the move, interrupted or refused', () => {
     __resetCryptoMigrationForTests(); // past the back-off
     // The phone's local pin and previous password survived its restart (they are on disk).
     await db.syncMeta.put({ ...(await db.syncMeta.get('sync-meta'))!, id: 'sync-meta' });
-    expect(await maybeMigrateRepository()).toBe(false); // a fresh device's pin is gone: nothing of its own to resume
+    expect(await move()).toBe(false); // a fresh device's pin is gone: nothing of its own to resume
   });
 
   it('the interrupted device itself resumes and finishes its move', async () => {
@@ -121,11 +133,11 @@ describe('the move, interrupted or refused', () => {
         throw new Error('network down');
       }
     };
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     networkDown = false;
     fakeRepo.beforeWrite = null;
     __resetCryptoMigrationForTests(); // past the back-off (the pin stays: it is this device's)
-    expect(await maybeMigrateRepository()).toBe(true);
+    expect(await move()).toBe(true);
     expect(fakeRepo.readText(ROTATION_MARKER_FILE)).toBeNull();
     expect((await db.syncMeta.get('sync-meta'))?.keyRotation).toBeUndefined();
     // C's changes now open under the new key.
@@ -140,7 +152,7 @@ describe('the move, interrupted or refused', () => {
     const key = getCachedEncryptionKey()!;
     await db.localSettings.update('local', { encryptionPassword: 'an older password nobody uses now' });
     cacheEncryptionKey(key, X.salt);
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     expect(isKeyringSalt(snapshotSalt())).toBe(false);
   });
 
@@ -148,7 +160,7 @@ describe('the move, interrupted or refused', () => {
     await becomePhone();
     expect(await syncNow()).toBeGreaterThanOrEqual(0);
     fakeRepo.writeText(ROTATION_MARKER_FILE, JSON.stringify({ newSalt: '$g2a$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA==', newVerifier: 'g.x', startedAt: Date.now() - 60_000 }));
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     expect(isKeyringSalt(snapshotSalt())).toBe(false);
   });
 
@@ -156,9 +168,9 @@ describe('the move, interrupted or refused', () => {
     await becomeLaptop();
     expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
     expect(await syncNow()).toBeGreaterThanOrEqual(0);
-    expect(await maybeMigrateRepository()).toBe(false);
+    expect(await move()).toBe(false);
     expect(isKeyringSalt(snapshotSalt())).toBe(false);
-    expect(await maybeMigrateRepository(Date.now(), { manual: true })).toBe(true);
+    expect(await move(Date.now(), { manual: true })).toBe(true);
     expect(isKeyringSalt(snapshotSalt())).toBe(true);
   });
 
@@ -167,13 +179,13 @@ describe('the move, interrupted or refused', () => {
     expect(await syncNow()).toBeGreaterThanOrEqual(0);
     fakeRepo.beforeWrite = (path) => { if (path === ROTATION_MARKER_FILE) throw new Error('network down'); };
     const t0 = Date.now();
-    expect(await maybeMigrateRepository(t0)).toBe(false);
+    expect(await move(t0)).toBe(false);
     const first = JSON.parse(localStorage.getItem('gtd25-crypto-move')!) as { failures: number; nextAt: number };
     expect(first.failures).toBe(1);
     expect(first.nextAt - t0).toBe(15 * 60_000);
-    expect(await maybeMigrateRepository(t0 + 60_000)).toBe(false); // waits, does not even try
+    expect(await move(t0 + 60_000)).toBe(false); // waits, does not even try
     expect(JSON.parse(localStorage.getItem('gtd25-crypto-move')!).failures).toBe(1);
-    expect(await maybeMigrateRepository(first.nextAt + 1)).toBe(false);
+    expect(await move(first.nextAt + 1)).toBe(false);
     const second = JSON.parse(localStorage.getItem('gtd25-crypto-move')!) as { failures: number; nextAt: number };
     expect(second.failures).toBe(2);
     expect(second.nextAt - (first.nextAt + 1)).toBe(30 * 60_000);
