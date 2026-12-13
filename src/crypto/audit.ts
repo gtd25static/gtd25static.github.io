@@ -126,10 +126,12 @@ export async function auditDevice(): Promise<AuditReport> {
   for (const entry of await rawRows('changeLog')) {
     t.add('pending changes', classifyText((entry.data as Record<string, unknown> | undefined)?._enc));
   }
-  await eachRawRow('sharedBlobs', (blob) => t.add('shared file cache', classifyBytes(blob.data)));
+  const [vault] = await rawRows('vault');
+  // Without Paranoid Mode the file cache holds plaintext (nothing to classify):
+  // its bytes are counted only on a device with a vault.
+  if (vault) await eachRawRow('sharedBlobs', (blob) => t.add('shared file cache', classifyBytes(blob.data)));
   for (const backup of await rawRows('localBackups')) t.add('safety backups', classifyText(backup.encrypted));
 
-  const [vault] = await rawRows('vault');
   if (vault) {
     t.add('vault: passphrase wrap', classifyText(vault.dekWrappedByPass));
     for (const k of (vault.securityKeys as Array<{ dekWrappedByPrf?: unknown }> | undefined) ?? []) {
@@ -155,7 +157,7 @@ export async function auditDevice(): Promise<AuditReport> {
   }
 
   const [local] = await rawRows('localSettings');
-  if (local?.deviceIdentity) notes.push('This device has a remote-unlock identity (P-256): replaced in the remote-unlock update.');
+  if (local?.deviceIdentity) notes.push('This device\'s remote-unlock identity keys are P-256 (kept until browsers offer post-quantum ones; not counted above).');
 
   return finish(t.all(), notes);
 }

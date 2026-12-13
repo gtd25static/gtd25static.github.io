@@ -51,14 +51,14 @@ function auditChangelog(t: Tally, label: string, json: string): void {
   for (const e of entries) t.add(`${label}: changes`, classifyText((e as { data?: { _enc?: unknown } } | null)?.data?._enc));
 }
 
-function auditRegistry(t: Tally, json: string): void {
+function auditRegistry(t: Tally, json: string, where: string): void {
   let reg: Record<string, unknown>;
   try { reg = JSON.parse(json) as Record<string, unknown>; } catch { return; }
   for (const e of Object.values(reg ?? {})) {
     if (!e || typeof e !== 'object' || !('name' in e)) continue; // a tombstone holds no ciphertext
     const name = typeof e.name === 'string' ? e.name : '';
     // Sealed entries carry "sealed:v1:" + ciphertext; an unsealed one names the device in the clear.
-    t.add('device registry: entries', name.startsWith('sealed:v1:') ? classifyText(name.slice('sealed:v1:'.length)) : 'legacy');
+    t.add(`device registry${where}: entries`, name.startsWith('sealed:v1:') ? classifyText(name.slice('sealed:v1:'.length)) : 'legacy');
   }
 }
 
@@ -67,12 +67,12 @@ function auditRegistry(t: Tally, json: string): void {
  * blob (RFC 9180 suite named in it) current; an answer's sealed key is judged
  * as any ciphertext.
  */
-function auditRemoteUnlockFile(t: Tally, json: string): void {
+function auditRemoteUnlockFile(t: Tally, json: string, where: string): void {
   const epk = (json.match(/"epk"/g) ?? []).length;
   const hpke = (json.match(/"suite":"p256-sha256-aes128gcm"/g) ?? []).length;
-  for (let i = 0; i < epk; i++) t.add('remote unlock exchanges', 'legacy');
-  for (let i = 0; i < hpke; i++) t.add('remote unlock exchanges', 'v2');
-  try { t.add('remote unlock exchanges', classifyText((JSON.parse(json) as { respBlob?: unknown }).respBlob)); } catch { /* not ours */ }
+  for (let i = 0; i < epk; i++) t.add(`remote unlock exchanges${where}`, 'legacy');
+  for (let i = 0; i < hpke; i++) t.add(`remote unlock exchanges${where}`, 'v2');
+  try { t.add(`remote unlock exchanges${where}`, classifyText((JSON.parse(json) as { respBlob?: unknown }).respBlob)); } catch { /* not ours */ }
 }
 
 async function auditFile(t: Tally, pat: string, repo: string, path: string, ref: string, branch: string, where: string): Promise<void> {
@@ -88,11 +88,11 @@ async function auditFile(t: Tally, pat: string, repo: string, path: string, ref:
   else if (/^gtd25-backup-(hourly|daily|weekly)\.json$/.test(path)) auditSnapshotLike(t, `backups${where}`, file.data);
   else if (/^gtd25-snapshot-v\d+\.backup\.json$/.test(path)) auditSnapshotLike(t, `migration backups${where}`, file.data);
   else if (path === 'gtd25-changelog.json') auditChangelog(t, `changelog${where}`, file.data);
-  else if (path === 'gtd25-devices.json') auditRegistry(t, file.data);
+  else if (path === 'gtd25-devices.json') auditRegistry(t, file.data, where);
   else if (path === 'gtd25-key-rotation.json') {
-    try { t.add('unfinished key change', classifyText((JSON.parse(file.data) as { newVerifier?: unknown }).newVerifier)); } catch { /* not ours */ }
+    try { t.add(`unfinished key change${where}`, classifyText((JSON.parse(file.data) as { newVerifier?: unknown }).newVerifier)); } catch { /* not ours */ }
   }
-  else if (/^gtd25-(unlock-req|unlock-resp|approver|cmd|wipe-status)-/.test(path)) auditRemoteUnlockFile(t, file.data);
+  else if (/^gtd25-(unlock-req|unlock-resp|approver|cmd|wipe-status)-/.test(path)) auditRemoteUnlockFile(t, file.data, where);
 }
 
 export async function auditRepository(pat: string, repo: string): Promise<AuditReport> {

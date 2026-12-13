@@ -218,6 +218,42 @@ export async function sealLegacyRegistryEntries(pat: string, repo: string, macKe
   return rewriteRegistry(pat, repo, macKey, macKey, true);
 }
 
+/**
+ * Drop the registry records that do not authenticate under `macKey` — left by
+ * devices forgotten long ago or from before a key change, ignored everywhere
+ * already (readAuthenticRegistry), and the last older-format ciphertext in the
+ * repository. Authentic records stay, entries and tombstones alike, even one
+ * whose sealed name does not open here (a newer build's, say).
+ *
+ * Deleting on a failed MAC is safe only with the repository's CURRENT key, so
+ * it refuses to touch anything unless that is evident from the file itself: at
+ * least one record verifies, and this device's own entry, if present, does.
+ * A concurrent write (CONFLICT) is not retried here — the key that judged the
+ * file may be stale by then; the caller tries again later. Returns how many it
+ * dropped, or -1 when it refused.
+ */
+export async function pruneUnreadableRegistryEntries(pat: string, repo: string, macKey: CryptoKey, ownDeviceId?: string): Promise<number> {
+  const existing = await getFile(pat, repo, REGISTRY_PATH);
+  const reg = existing ? safeParseRegistry(existing.data) : null;
+  if (!existing || !reg) return 0;
+  const authentic = new Set<string>();
+  for (const [id, e] of Object.entries(reg)) {
+    if (e && typeof e === 'object' && (await isAuthenticTombstone(e, macKey) || await isAuthenticEntry(e, macKey))) authentic.add(id);
+  }
+  if (authentic.size === 0) return -1; // nothing verifies: this key is not the file's
+  if (ownDeviceId && Object.prototype.hasOwnProperty.call(reg, ownDeviceId) && !authentic.has(ownDeviceId)) return -1;
+  const drop = Object.keys(reg).filter((id) => !authentic.has(id));
+  if (drop.length === 0) return 0;
+  for (const id of drop) delete reg[id];
+  try {
+    await putFile(pat, repo, REGISTRY_PATH, JSON.stringify(reg), existing.sha);
+  } catch (err) {
+    if (err instanceof Error && err.message === 'CONFLICT') return -1;
+    throw err;
+  }
+  return drop.length;
+}
+
 async function rewriteRegistry(pat: string, repo: string, oldMacKey: CryptoKey, newMacKey: CryptoKey, legacyOnly: boolean): Promise<boolean> {
   for (let attempt = 1; ; attempt++) {
     const existing = await getFile(pat, repo, REGISTRY_PATH);

@@ -161,6 +161,59 @@ export async function afterSync(): Promise<void> {
   await maybeMigrateRepository();
   const { maybeUpgradeRemoteUnlock } = await import('./remote-unlock');
   await maybeUpgradeRemoteUnlock();
+  await maybePruneRegistry();
+}
+
+// Once per repository key on each device: the registry's unusable entries go
+// (sync/remote-unlock pruneUnreadableRegistryEntries), and the history that held
+// them is squashed at the next sync. Only when nothing about the key is in doubt:
+// no key change pinned here or marked on the remote (its re-MAC of the registry
+// may not have run yet), and the stored password derives exactly the key in use
+// (a key typed at a prompt with "remember" unticked leaves an older one stored).
+// Refused or failed: tried again at a later sync, backing off.
+const REGISTRY_PRUNED_KEY = 'gtd25-registry-pruned';
+const PRUNE_BACKOFF_KEY = 'gtd25-registry-prune-backoff';
+
+async function maybePruneRegistry(now: number = Date.now()): Promise<void> {
+  const salt = getCachedSalt();
+  const key = getCachedEncryptionKey();
+  if (!salt || !key || !isKeyringSalt(salt) || isRotationInFlight() || readPrunedFor() === salt) return;
+  if (isParanoidFlagSet() && !isUnlocked()) return;
+  let backoff: Backoff = { failures: 0, nextAt: 0 };
+  try { backoff = JSON.parse(localStorage.getItem(PRUNE_BACKOFF_KEY) ?? 'null') ?? backoff; } catch { /* none */ }
+  if (now < backoff.nextAt) return;
+  const local = await db.localSettings.get('local');
+  const pat = await getSyncPat();
+  const password = await storedSyncPassword();
+  if (!pat || !local?.githubRepo || !password) return;
+  if ((await db.syncMeta.get('sync-meta'))?.keyRotation) return;
+  const fail = () => {
+    const failures = backoff.failures + 1;
+    try { localStorage.setItem(PRUNE_BACKOFF_KEY, JSON.stringify({ failures, nextAt: now + Math.min(MAX_RETRY_MS, FIRST_RETRY_MS * 2 ** (failures - 1)) })); } catch { /* no storage */ }
+  };
+  try {
+    if (await getFile(pat, local.githubRepo, ROTATION_MARKER_FILE)) return; // a key change under way: later
+    if (!(await passwordOpens(password, salt, key))) { fail(); return; }
+    const { pruneUnreadableRegistryEntries } = await import('./remote-unlock');
+    const { deriveRegistryMacKey } = await import('./remote-unlock-crypto');
+    const dropped = await pruneUnreadableRegistryEntries(pat, local.githubRepo, await deriveRegistryMacKey(password, salt), local.deviceId);
+    if (dropped < 0) { fail(); return; }
+    if (dropped > 0) {
+      const { requestDefaultBranchSquash } = await import('./history-compaction');
+      await requestDefaultBranchSquash();
+    }
+    try {
+      localStorage.setItem(REGISTRY_PRUNED_KEY, salt);
+      localStorage.removeItem(PRUNE_BACKOFF_KEY);
+    } catch { /* next sync tries again */ }
+  } catch (err) {
+    recordError('cryptoMigration.registryPrune', err);
+    fail();
+  }
+}
+
+function readPrunedFor(): string | null {
+  try { return localStorage.getItem(REGISTRY_PRUNED_KEY); } catch { return null; }
 }
 
 /** Tests only. */
