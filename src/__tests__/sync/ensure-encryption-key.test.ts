@@ -3,8 +3,7 @@ vi.setConfig({ testTimeout: 20_000 });
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import {
-  cacheEncryptionKey, clearEncryptionKey, hasEncryptionKey, getCachedSalt,
-  deriveKey, generateSalt,
+  cacheEncryptionKey, clearEncryptionKey, hasEncryptionKey, getCachedSalt, deriveKey, generateSyncSalt,
 } from '../../sync/crypto';
 import { ensureEncryptionKey } from '../../sync/sync-engine';
 
@@ -22,7 +21,7 @@ afterEach(() => {
 
 describe('sync key self-heal (NO_SYNC_KEY after cache expiry)', () => {
   it('the idle expiry drops the key but the salt survives', async () => {
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const key = await deriveKey(PW, salt);
     vi.useFakeTimers();
     cacheEncryptionKey(key, salt);
@@ -32,7 +31,7 @@ describe('sync key self-heal (NO_SYNC_KEY after cache expiry)', () => {
   });
 
   it('re-derives on demand from the stored password + surviving salt', async () => {
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const key = await deriveKey(PW, salt);
     vi.useFakeTimers();
     cacheEncryptionKey(key, salt);
@@ -47,7 +46,7 @@ describe('sync key self-heal (NO_SYNC_KEY after cache expiry)', () => {
   });
 
   it('returns null (no throw, no prompt) when the stored password is missing', async () => {
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const key = await deriveKey(PW, salt);
     vi.useFakeTimers();
     cacheEncryptionKey(key, salt);
@@ -60,7 +59,7 @@ describe('sync key self-heal (NO_SYNC_KEY after cache expiry)', () => {
   });
 
   it('returns the cached key untouched when it has not expired', async () => {
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const key = await deriveKey(PW, salt);
     cacheEncryptionKey(key, salt);
     expect(await ensureEncryptionKey()).toBe(key);

@@ -29,8 +29,7 @@ import {
 } from '../../sync/sync-engine';
 import { BACKUP_FILES } from '../../sync/remote-backups';
 import {
-  cacheEncryptionKey, clearEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData, decryptSyncData,
-  encryptChangeEntries,
+  cacheEncryptionKey, clearEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries,
 } from '../../sync/crypto';
 import { awaitingCatchUpSync } from '../../db';
 import { checkRecurringTasks } from '../../hooks/use-recurring';
@@ -41,7 +40,7 @@ let remote: Map<string, { data: string; sha: string }>;
 let shaCounter = 0;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 
@@ -193,7 +192,7 @@ describe('an abandoned password-change mark', () => {
 
   it('one that never committed is pinned here, so Settings offers to finish or forget it', async () => {
     await setRemote();
-    const other = await deriveKey('another-password', generateSalt());
+    const other = await deriveKey('another-password', generateSyncSalt());
     const pin = { newSalt: 'other-salt', newVerifier: await createVerifier(other), startedAt: Date.now() - 2 * HOUR };
     remote.set(ROTATION_MARKER_FILE, { data: JSON.stringify(pin), sha: 'm1' });
 

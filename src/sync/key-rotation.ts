@@ -130,29 +130,15 @@ export async function discardUnfinishedRotation(): Promise<void> {
   await forgetPreviousSyncPassword();
 }
 
-export interface RotateOptions {
-  /** No toasts, and the first sync is not a manual one (it honours a rate-limit pause). */
-  quiet?: boolean;
-  /**
-   * The automatic move to the current format (sync/crypto-migration.ts): the
-   * password is the one in use. Re-checked inside the sync lock — the
-   * repository still on a legacy salt and `newPassword` opening the key in
-   * use — or a change this device has pinned to resume; otherwise nothing is
-   * started (another tab, device or the user got there first).
-   */
-  moveOnly?: boolean;
-}
-
 export { isRotationInFlight } from './rotation-state';
 
 export async function rotateSyncKey(
   newPassword: string,
   onProgress: (progress: RotationProgress) => void = () => {},
-  options: RotateOptions = {},
 ): Promise<RotationResult> {
   rotationStarted();
   try {
-    return await rotateSyncKeyNow(newPassword, onProgress, options);
+    return await rotateSyncKeyNow(newPassword, onProgress);
   } finally {
     rotationEnded();
   }
@@ -161,7 +147,6 @@ export async function rotateSyncKey(
 async function rotateSyncKeyNow(
   newPassword: string,
   onProgress: (progress: RotationProgress) => void,
-  options: RotateOptions,
 ): Promise<RotationResult> {
   const local = await db.localSettings.get('local');
   const pat = await getSyncPat();
@@ -177,7 +162,7 @@ async function rotateSyncKeyNow(
   // 1. Up to date under the old key: pulled, and nothing left to push.
   onProgress({ phase: 'syncing' });
   endSyncSession(); // remote entries cached under the old key must not be re-pushed
-  if ((await syncNow(!options.quiet)) < 0) {
+  if ((await syncNow(true)) < 0) {
     throw new Error('Could not sync before changing the password. Check the connection and try again.');
   }
   if (await hasPendingEntries()) {
@@ -191,7 +176,14 @@ async function rotateSyncKeyNow(
   // the cache, step 5 re-encrypted nothing — tier backups were overwritten with
   // today's snapshot, the registry stayed under the old MAC, old-key changelog
   // entries were dropped.
-  const previous = (await db.syncMeta.get('sync-meta'))?.keyRotation ? await getPreviousSyncPassword() : null;
+  let previous = (await db.syncMeta.get('sync-meta'))?.keyRotation ? await getPreviousSyncPassword() : null;
+  if (previous && !isKeyringSalt(previous.salt)) {
+    // Left by the move off PBKDF2 (2026-12-12, same password): that move is
+    // behind every repository now, and its key is no longer derived. Forgotten.
+    await db.syncMeta.update('sync-meta', { keyRotation: undefined });
+    await forgetPreviousSyncPassword();
+    previous = null;
+  }
   if (previous) {
     oldKey = await deriveKey(previous.password, previous.salt);
     oldSalt = previous.salt;
@@ -207,31 +199,16 @@ async function rotateSyncKeyNow(
   // already moved, or leave the vault holding a password the remote did not have.
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   return inCriticalSection<RotationResult>(() => holdVaultLock(async () => (locks
-    ? await locks.request(SYNC_LOCK_NAME, () => rotateHoldingLock(creds, keys, onProgress, options))
-    : await rotateHoldingLock(creds, keys, onProgress, options))));
-}
-
-/** The automatic move's re-check, inside the sync lock (see RotateOptions.moveOnly). */
-async function moveStillWanted(creds: Creds, { newPassword, oldKey, oldSalt }: Keys): Promise<boolean> {
-  if ((await db.syncMeta.get('sync-meta'))?.keyRotation) return true; // resuming this device's own
-  const snapshot = await getFile(creds.pat, creds.repo, SNAPSHOT_FILE);
-  const remoteSalt = snapshot ? (JSON.parse(snapshot.data) as SyncData).encryptionSalt : undefined;
-  if (!remoteSalt || isKeyringSalt(remoteSalt) || remoteSalt !== oldSalt) return false;
-  // The stored password must be the one in use (a key typed at a prompt with
-  // "remember" unticked leaves an older one stored): it must derive this key.
-  return checkVerifier(await deriveKey(newPassword, oldSalt), await createVerifier(oldKey));
+    ? await locks.request(SYNC_LOCK_NAME, () => rotateHoldingLock(creds, keys, onProgress))
+    : await rotateHoldingLock(creds, keys, onProgress))));
 }
 
 async function rotateHoldingLock(
   creds: Creds,
   keys: Keys,
   onProgress: (progress: RotationProgress) => void,
-  options: RotateOptions = {},
 ): Promise<RotationResult> {
   const { newPassword, oldPassword, oldKey, oldSalt } = keys;
-  if (options.moveOnly && !(await moveStillWanted(creds, keys))) {
-    throw new Error('The repository no longer needs moving (or not with this password)');
-  }
   // 2. The new key: pinned now, or the pin of an unfinished rotation — this
   //    device's, or the one the remote mark carries (started on another device).
   const marker = await getFile(creds.pat, creds.repo, ROTATION_MARKER_FILE);
@@ -302,7 +279,7 @@ async function rotateHoldingLock(
   await rememberSyncPassword(newPassword);
   let encrypted: SyncData | null = null;
   try {
-    encrypted = await forcePushHoldingLock({ backupExisting: false, rekeyChangelogFrom: oldKey, quiet: options.quiet });
+    encrypted = await forcePushHoldingLock({ backupExisting: false, rekeyChangelogFrom: oldKey });
     // A push can fail AFTER its snapshot landed (the changelog step, or a reply
     // lost on the way back): then the remote is on the new key already.
     if (!encrypted) encrypted = await committedSnapshot(creds, newKey, newSalt);

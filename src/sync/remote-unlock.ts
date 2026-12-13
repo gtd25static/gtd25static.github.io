@@ -10,11 +10,11 @@ import {
 } from './remote-unlock-crypto';
 import { getFile, putFile, deleteFile, getFileConditional, type ConditionalFile } from './github-api';
 import {
-  eciesEncryptTo, eciesDecrypt, signPayload, verifyPayload, verificationCode,
-  b64encode, b64decode, type EciesBlob,
+  signPayload, verifyPayload, verificationCode,
+  b64encode, b64decode,
   hpkeSealTo, hpkeOpenWith, isHpkeBlob, requestPskFromRuk, CAP_HPKE, type HpkeBlob,
 } from './remote-unlock-crypto';
-import { encryptBlob, decryptBlob, markLegacyWriteKey } from './crypto';
+import { encryptBlob, decryptBlob } from './crypto';
 import { ctx } from '../crypto/envelope';
 import { importKekFromBytes } from '../db/vault-crypto';
 import { isParanoidFlagSet } from '../db/paranoid-flag';
@@ -25,7 +25,6 @@ import { keyringBits, keyringOf, isKeyringSalt, HPKE_PSK_LABEL } from '../crypto
 import { isRotationInFlight } from './rotation-state';
 import { deriveRegistryMacKey, deriveRegistrySealKey } from './remote-unlock-crypto';
 import { recordError } from '../lib/diagnostics';
-import { requestDefaultBranchSquash } from './history-compaction';
 
 // --- Mailbox file paths (live in the existing sync repo) ---
 export const REGISTRY_PATH = 'gtd25-devices.json';
@@ -114,15 +113,12 @@ async function isAuthenticTombstone(e: unknown, macKey: CryptoKey): Promise<bool
 // The device name and Paranoid flag travel sealed (AES-GCM under a key derived
 // from the registry MAC key, so readable only with the sync password): on the
 // wire `name` is SEALED_PREFIX + ciphertext and `paranoid` is always false. The
-// MAC covers those wire values, so a build from before sealing still verifies
-// the entry (it shows the ciphertext as the name until it updates). Entries
-// written before sealing (plaintext name) are still read, and sealed in place by
-// sealLegacyRegistryEntries.
+// MAC covers those wire values. An entry with its name in the clear (from
+// before sealing) is not read any more: it counts as absent.
 const SEALED_PREFIX = 'sealed:v1:';
 // The plaintext is padded to a multiple of this, so the ciphertext's length
 // does not give away the name's.
 const SEAL_PAD = 128;
-const sealAad = (deviceId: string): Uint8Array => te0.encode(`registry-seal|${deviceId}`);
 
 export function isSealedEntry(e: { name?: unknown }): boolean {
   return typeof e.name === 'string' && e.name.startsWith(SEALED_PREFIX);
@@ -136,16 +132,16 @@ async function sealedWireEntry(
   // with it; older builds read past it).
   const body = JSON.stringify({ n: e.name, p: e.paranoid, ...(e.caps?.length ? { c: e.caps } : {}) });
   const plaintext = body + ' '.repeat((SEAL_PAD - (te0.encode(body).length % SEAL_PAD)) % SEAL_PAD);
-  const sealed = await encryptBlob(await deriveRegistrySealKey(macKey), plaintext, ctx('registry-seal', e.deviceId), sealAad(e.deviceId));
+  const sealed = await encryptBlob(await deriveRegistrySealKey(macKey), plaintext, ctx('registry-seal', e.deviceId));
   const wire = { deviceId: e.deviceId, name: SEALED_PREFIX + sealed, ecdhPub: e.ecdhPub, ecdsaPub: e.ecdsaPub, paranoid: false, updatedAt: e.updatedAt };
   return { ...wire, mac: await registryMac(macKey, registryEntryBytes(wire)) };
 }
 
 /** An authentic entry with its real name and Paranoid flag; null when a sealed one does not open. */
 async function openEntry(e: RegistryEntry, macKey: CryptoKey): Promise<RegistryEntry | null> {
-  if (!isSealedEntry(e)) return e; // written before sealing
+  if (!isSealedEntry(e)) return null; // its name in the clear: from before sealing, not read any more
   try {
-    const body = JSON.parse(await decryptBlob(await deriveRegistrySealKey(macKey), e.name.slice(SEALED_PREFIX.length), ctx('registry-seal', e.deviceId), sealAad(e.deviceId))) as { n?: unknown; p?: unknown; c?: unknown };
+    const body = JSON.parse(await decryptBlob(await deriveRegistrySealKey(macKey), e.name.slice(SEALED_PREFIX.length), ctx('registry-seal', e.deviceId))) as { n?: unknown; p?: unknown; c?: unknown };
     if (typeof body.n !== 'string' || typeof body.p !== 'boolean') return null;
     const caps = Array.isArray(body.c) ? body.c.filter((c): c is string => typeof c === 'string') : undefined;
     return { ...e, name: body.n, paranoid: body.p, ...(caps?.length ? { caps } : {}) };
@@ -206,16 +202,7 @@ export async function publishRegistryEntry(pat: string, repo: string, entry: Reg
  * way). Retried on a concurrent write.
  */
 export async function remacRegistry(pat: string, repo: string, oldMacKey: CryptoKey, newMacKey: CryptoKey): Promise<void> {
-  await rewriteRegistry(pat, repo, oldMacKey, newMacKey, false);
-}
-
-/**
- * Seal, in place, every authentic entry still carrying its name and Paranoid
- * flag in the clear (written before sealing, or by a build that predates it).
- * True when it rewrote the file.
- */
-export async function sealLegacyRegistryEntries(pat: string, repo: string, macKey: CryptoKey): Promise<boolean> {
-  return rewriteRegistry(pat, repo, macKey, macKey, true);
+  await rewriteRegistry(pat, repo, oldMacKey, newMacKey);
 }
 
 /**
@@ -254,7 +241,7 @@ export async function pruneUnreadableRegistryEntries(pat: string, repo: string, 
   return drop.length;
 }
 
-async function rewriteRegistry(pat: string, repo: string, oldMacKey: CryptoKey, newMacKey: CryptoKey, legacyOnly: boolean): Promise<boolean> {
+async function rewriteRegistry(pat: string, repo: string, oldMacKey: CryptoKey, newMacKey: CryptoKey): Promise<boolean> {
   for (let attempt = 1; ; attempt++) {
     const existing = await getFile(pat, repo, REGISTRY_PATH);
     const reg = existing ? safeParseRegistry(existing.data) : null;
@@ -262,9 +249,7 @@ async function rewriteRegistry(pat: string, repo: string, oldMacKey: CryptoKey, 
     let changed = false;
     for (const [id, e] of Object.entries(reg)) {
       if (!e || typeof e !== 'object') continue;
-      if (legacyOnly && 'name' in e && isSealedEntry(e)) continue;
       if (await isAuthenticTombstone(e, oldMacKey)) {
-        if (legacyOnly) continue; // nothing in a tombstone to seal
         const t = e as RegistryTombstone;
         reg[id] = { ...t, mac: await registryMac(newMacKey, tombstoneBytes(t.deviceId, t.removedAt)) };
         changed = true;
@@ -340,9 +325,7 @@ function wipeStatusBytes(s: {
   return te.encode(`wipe-status|${s.target}|${s.commandNonce}|${s.commandTs}|${s.wipedAt}|${s.fromApproverDeviceId}|${s.protectedDeviceId}`);
 }
 function requestKeyBytes(k: RequestKey): string {
-  return isHpkeRequestKey(k)
-    ? `hpke:${k.hpke.map((b) => `${b.suite}.${b.mode}.${b.enc}.${b.ct}`).join('+')}`
-    : `${k.epk.x}:${k.ct}`;
+  return `hpke:${k.hpke.map((b) => `${b.suite}.${b.mode}.${b.enc}.${b.ct}`).join('+')}`;
 }
 function requestBytes(r: { fromDeviceId: string; nonce: string; ts: number; kForApprover: Record<string, RequestKey> }): Uint8Array {
   const ks = Object.keys(r.kForApprover).sort().map((id) => `${id}:${requestKeyBytes(r.kForApprover[id])}`).join(',');
@@ -354,20 +337,17 @@ function responseBytes(r: { forNonce: string; fromApproverDeviceId: string; ts: 
   return te.encode(`resp|${r.forNonce}|${r.fromApproverDeviceId}|${r.ts}|${r.respBlob}|${r.requestDigest}`);
 }
 // Canonical bytes an approver-invite is signed over. Binds the invite to THIS recipient
-// (so it can't be re-targeted), the sender, the timestamp, and the exact ECIES blob
+// (so it can't be re-targeted), the sender, the timestamp, and the exact HPKE blob
 // carrying RUK — signed by the sender's device key and verified against the
 // MAC-authenticated registry on accept (ACR-007).
 function inviteBytesV2(recipientDeviceId: string, i: { fromDeviceId: string; ts: number; rukHpke: HpkeBlob }): Uint8Array {
   return te.encode(`invite2|${recipientDeviceId}|${i.fromDeviceId}|${i.ts}|${i.rukHpke.suite}.${i.rukHpke.mode}.${i.rukHpke.enc}.${i.rukHpke.ct}`);
 }
-function inviteBytes(recipientDeviceId: string, i: { fromDeviceId: string; ts: number; rukEcies: EciesBlob }): Uint8Array {
-  return te.encode(`invite|${recipientDeviceId}|${i.fromDeviceId}|${i.ts}|${i.rukEcies.epk.x}:${i.rukEcies.ct}`);
-}
 
 /**
  * Canonical SHA-256 digest of an unlock request over the SAME signed bytes used for
  * `requestBytes` — i.e. it pins fromDeviceId, nonce, ts, and the full kForApprover map
- * (so the exact ECIES key material the user's verification code was derived from). Used
+ * (so the exact key material the user's verification code was derived from). Used
  * to bind approval to the request that was verified + displayed (see ACR-001).
  */
 async function requestDigest(r: { fromDeviceId: string; nonce: string; ts: number; kForApprover: Record<string, RequestKey> }): Promise<string> {
@@ -376,11 +356,10 @@ async function requestDigest(r: { fromDeviceId: string; nonce: string; ts: numbe
 }
 
 // --- Wire shapes ---
-// rukEcies (older builds) or rukHpke (HPKE; the signature then covers inviteBytesV2).
-interface ApproverInvite { fromDeviceId: string; fromEcdsaPub: JsonWebKey; rukEcies?: EciesBlob; rukHpke?: HpkeBlob; ts: number; sig?: string }
-/** k for one approver: ECIES (an older approver) or HPKE, sealed under each request psk the requester holds. */
-type RequestKey = EciesBlob | { hpke: HpkeBlob[] };
-const isHpkeRequestKey = (k: RequestKey): k is { hpke: HpkeBlob[] } => 'hpke' in k;
+// The signature covers inviteBytesV2.
+interface ApproverInvite { fromDeviceId: string; fromEcdsaPub: JsonWebKey; rukHpke?: HpkeBlob; ts: number; sig?: string }
+/** k for one approver, sealed (HPKE) under each request psk the requester holds. */
+type RequestKey = { hpke: HpkeBlob[] };
 interface WipeCommand { target: string; nonce: string; ts: number; from: string; sig: string }
 interface WipeStatus { target: string; commandNonce: string; commandTs: number; wipedAt: number; fromApproverDeviceId: string; protectedDeviceId: string; sig: string }
 interface UnlockRequest { fromDeviceId: string; nonce: string; ts: number; kForApprover: Record<string, RequestKey>; sig: string }
@@ -437,11 +416,22 @@ function withHandoutLock<T>(fn: () => Promise<T>): Promise<T> {
 // is a subkey of its keyring): after a sync-password change an approver that had
 // not opened its invite yet could never open it — so the key is handed out again.
 const HANDOUT_SALT_KEY = 'gtd25-ruk-handout-salt';
-// Which hand-out staged the key now staged: only one the upgrade staged is the
-// upgrade's to finish (a removal's staged key must not reach the removed device).
-const UPGRADE_STAGED_KEY = 'gtd25-ruk-upgrade-staged';
-// Back-off of the automatic upgrade after a failure (15 min doubling, to a day).
+// Back-off of the automatic re-hand-out after a failure (15 min doubling, to a day).
 const UPGRADE_BACKOFF_KEY = 'gtd25-ruk-upgrade-backoff';
+// Set by the builds of 2026-12-13 while their move to HPKE had a new key staged:
+// a key staged under it is that move's to finish (the re-hand-out does).
+const UPGRADE_STAGED_KEY = 'gtd25-ruk-upgrade-staged';
+
+/** After a hand-out reached EVERY approver: their invites are sealed for `salt`'s keyring (if it is still the one in use). */
+function markHandedOut(salt: string | null): void {
+  if (salt && isKeyringSalt(salt) && getCachedSalt() === salt) writeLocal(HANDOUT_SALT_KEY, salt);
+}
+
+/** Refuse, before anything changes, a hand-out to an approver whose build cannot read it. */
+function requireHpke(approvers: RemoteApproverInfo[]): void {
+  const old = approvers.find((a) => !a.caps?.includes(CAP_HPKE));
+  if (old) throw new Error(`“${old.name}” runs an older version of the app: update it, then try again`);
+}
 
 function readLocal(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -461,38 +451,33 @@ async function invitePsk(macKey: CryptoKey): Promise<{ psk: Uint8Array; id: stri
   return ring ? { psk: await keyringBits(ring, HPKE_PSK_LABEL), id: INVITE_PSK_ID } : undefined;
 }
 
-/**
- * Hand `ruk` to one approver: HPKE (psk mode under the keyring, when there is
- * one) if its build speaks it, else ECIES as every older build reads.
- */
+/** Hand `ruk` to one approver: HPKE, psk mode under the keyring. */
 async function deliverRuk(
   c: { pat: string; repo: string; deviceId: string; macKey: CryptoKey }, identity: DeviceIdentity, a: RemoteApproverInfo, ruk: Uint8Array,
 ): Promise<void> {
+  // Every build that can be an approver now speaks HPKE (a device on one that
+  // does not has to update first: its registry entry says which it runs).
+  requireHpke([a]);
   const ts = Date.now();
-  let invite: ApproverInvite;
-  if (a.caps?.includes(CAP_HPKE)) {
-    const psk = await invitePsk(c.macKey);
-    try {
-      const rukHpke = await hpkeSealTo(a.ecdhPub, ruk, inviteInfo(c.deviceId, a.deviceId, ts), psk);
-      const sig = await signPayload(identity.ecdsaPriv, inviteBytesV2(a.deviceId, { fromDeviceId: c.deviceId, ts, rukHpke }));
-      invite = { fromDeviceId: c.deviceId, fromEcdsaPub: identity.ecdsaPub, rukHpke, ts, sig };
-    } finally {
-      psk?.psk.fill(0);
-    }
-  } else {
-    const rukEcies = await eciesEncryptTo(a.ecdhPub, ruk);
-    const sig = await signPayload(identity.ecdsaPriv, inviteBytes(a.deviceId, { fromDeviceId: c.deviceId, ts, rukEcies }));
-    invite = { fromDeviceId: c.deviceId, fromEcdsaPub: identity.ecdsaPub, rukEcies, ts, sig };
+  const psk = await invitePsk(c.macKey);
+  try {
+    const rukHpke = await hpkeSealTo(a.ecdhPub, ruk, inviteInfo(c.deviceId, a.deviceId, ts), psk);
+    const sig = await signPayload(identity.ecdsaPriv, inviteBytesV2(a.deviceId, { fromDeviceId: c.deviceId, ts, rukHpke }));
+    await postApproverInvite(c.pat, c.repo, a.deviceId, { fromDeviceId: c.deviceId, fromEcdsaPub: identity.ecdsaPub, rukHpke, ts, sig });
+  } finally {
+    psk?.psk.fill(0);
   }
-  await postApproverInvite(c.pat, c.repo, a.deviceId, invite);
-  writeLocal(HANDOUT_SALT_KEY, getCachedSalt());
 }
 
 /** `listed` with what each device's build speaks now, from the authentic registry. */
 function withCurrentCaps(listed: RemoteApproverInfo[], authentic: RegistryEntry[]): RemoteApproverInfo[] {
+  // The entry speaks for the device's build as it is now: one published without
+  // caps comes from a build that speaks none of them (any more).
   return listed.map((a) => {
-    const caps = authentic.find((e) => e.deviceId === a.deviceId)?.caps;
-    return caps ? { ...a, caps } : a;
+    const entry = authentic.find((e) => e.deviceId === a.deviceId);
+    if (!entry) return a;
+    const { caps: _stale, ...rest } = a;
+    return entry.caps ? { ...rest, caps: entry.caps } : rest;
   });
 }
 
@@ -502,7 +487,7 @@ const approverInfo = (a: RemoteApproverInfo, addedAt: number): RemoteApproverInf
 
 /**
  * Enroll the chosen (Paranoid-OFF) approver devices. Publishes this device's
- * registry entry, wraps the DEK under a fresh RUK, ECIES-delivers RUK to each
+ * registry entry, wraps the DEK under a fresh RUK, HPKE-delivers RUK to each
  * approver's inbox, caches approver public keys locally, and keeps the PAT in
  * plaintext so the locked device can poll the mailbox. Requires the vault unlocked.
  */
@@ -512,12 +497,14 @@ export function enableRemoteUnlock(ctx: EnrollContext, approverDeviceIds: string
 
 async function enableRemoteUnlockLocked(ctx: EnrollContext, approverDeviceIds: string[]): Promise<RegistryEntry[]> {
   const { pat, repo, deviceId, deviceName, macKey } = ctx;
+  const salt = getCachedSalt();
   const identity = await ensureDeviceIdentity();
   await publishRegistryEntry(pat, repo, await buildRegistryEntry(deviceId, deviceName, publicIdentityOf(identity), true, macKey));
 
   const authentic = await readAuthenticRegistry(pat, repo, macKey);
   const approvers = authentic.filter((e) => approverDeviceIds.includes(e.deviceId) && !e.paranoid && e.deviceId !== deviceId);
   if (approvers.length === 0) throw new Error('Select at least one eligible (non-Paranoid) approver device');
+  requireHpke(approvers);
 
   // Deliver first, wrap last — like removeApprover. The other way round, a failed
   // delivery left the DEK wrapped under a key some approvers held while Settings
@@ -540,6 +527,7 @@ async function enableRemoteUnlockLocked(ctx: EnrollContext, approverDeviceIds: s
     ruk.fill(0);
   }
 
+  markHandedOut(salt);
   const addedAt = Date.now();
   await setRemoteApprovers(approvers.map((a) => approverInfo(a, addedAt)));
   // Keep the PAT plaintext so the locked device can reach the mailbox.
@@ -549,7 +537,7 @@ async function enableRemoteUnlockLocked(ctx: EnrollContext, approverDeviceIds: s
 
 /**
  * Add MORE approver devices to an already-enrolled circle WITHOUT re-keying the
- * existing ones: recover the stable RUK (needs the vault unlocked) and ECIES-deliver
+ * existing ones: recover the stable RUK (needs the vault unlocked) and HPKE-deliver
  * it to each new approver, then append them to the cached approver list.
  */
 export function addApprovers(ctx: EnrollContext, approverDeviceIds: string[]): Promise<RegistryEntry[]> {
@@ -565,6 +553,7 @@ async function addApproversLocked(ctx: EnrollContext, approverDeviceIds: string[
   const existing = new Set((vault?.remoteUnlock?.approvers ?? []).map((a) => a.deviceId));
   const toAdd = authentic.filter((e) => approverDeviceIds.includes(e.deviceId) && !e.paranoid && e.deviceId !== deviceId && !existing.has(e.deviceId));
   if (toAdd.length === 0) throw new Error('Select at least one new eligible (non-Paranoid) device');
+  requireHpke(toAdd);
   const identity = await ensureDeviceIdentity();
   try {
     for (const a of toAdd) await deliverRuk(ctx, identity, a, ruk);
@@ -611,17 +600,20 @@ async function reissueRemoteUnlockLocked(ctx?: EnrollContext): Promise<boolean> 
   const listed = vault?.remoteUnlock?.approvers ?? [];
   if (listed.length === 0) return false;
   const ruk = crypto.getRandomValues(new Uint8Array(32));
+  const salt = getCachedSalt();
   try {
     const c = ctx ?? await buildEnrollContext();
     const authentic = await readAuthenticRegistry(c.pat, c.repo, c.macKey);
     const approvers = withCurrentCaps(stillEligible(listed, authentic), authentic);
     if (approvers.length === 0) throw new Error('No approver can receive the new key');
+    requireHpke(approvers);
     const identity = await ensureDeviceIdentity();
     const staged = await getStagedRukRaw(); // an earlier interrupted hand-out: reuse what some may hold
     if (staged) ruk.set(staged);
     else await stageNextRuk(ruk); // opens the vault for whoever gets it, even if the hand-out dies
     for (const a of approvers) await deliverRuk(c, identity, a, ruk);
     await promoteNextRuk(ruk);
+    markHandedOut(salt);
     await setRemoteApprovers(approvers);
     await db.localSettings.update('local', { githubPat: c.pat });
     return true;
@@ -674,6 +666,8 @@ async function removeApproverLocked(ctx: EnrollContext, targetDeviceId: string):
     return { remaining: 0 };
   }
 
+  requireHpke(staying); // before anything is staged
+  const salt = getCachedSalt();
   const identity = await ensureDeviceIdentity();
   // A retry after an interrupted removal hands out the key already staged: some
   // approvers hold it, and a fresh one replaced it before reaching them — then,
@@ -691,6 +685,7 @@ async function removeApproverLocked(ctx: EnrollContext, targetDeviceId: string):
     }
     // Every remaining approver has the new key — now make it the one that opens.
     await promoteNextRuk(ruk);
+    markHandedOut(salt);
   } catch (err) {
     // Be exact about the state we are leaving behind. The staged key opens the
     // vault too, so those already handed it can unlock; the device being removed
@@ -718,93 +713,63 @@ async function removeApproverLocked(ctx: EnrollContext, targetDeviceId: string):
 }
 
 /**
- * Move this protected device's remote unlock to HPKE, once: a NEW remote-unlock
- * key handed to every approver in HPKE (psk under the sync keyring), the DEK
- * re-wrapped under it, the request psk derived from it, and this device's old
- * request/answer files (ECIES) deleted, the history squashed at the next sync.
- * The old key, which an ECIES message in the repository's history carries,
- * opens nothing from then on.
- *
- * Only when it can complete for everyone: the repository has its keyring (the
- * invites' psk) and every approver's build speaks HPKE (its registry entry says
- * so) — until then nothing changes and the next sync asks again. Unlike
- * reissueRemoteUnlock, a failure turns nothing off: the key is staged first
- * (both keys open the vault meanwhile), and a retry hands out the same one.
- * Returns true when it ran to the end.
+ * Keeps remote unlock in working order after a sync, with no user action:
+ *  - after a sync-password change, the key is handed out again to every
+ *    approver, sealed for the new keyring (an approver that had not opened its
+ *    invite before the change could never open it otherwise);
+ *  - a device left without its request psk, or with approvers listed without
+ *    what their builds speak now, is brought up to date the same way;
+ *  - a key the 2026-12-13 builds staged for their move to HPKE, and did not get
+ *    to promote, is handed out and promoted (some approvers may already hold it).
+ * Same key otherwise; nothing turned off on failure (it backs off and tries again
+ * at a later sync). Returns true when it ran to the end.
  */
-export function maybeUpgradeRemoteUnlock(): Promise<boolean> {
-  return withHandoutLock(() => maybeUpgradeRemoteUnlockLocked());
+export function maybeRehandoutRemoteUnlock(ctx?: EnrollContext): Promise<boolean> {
+  return withHandoutLock(() => maybeRehandoutRemoteUnlockLocked(ctx));
 }
 
-async function maybeUpgradeRemoteUnlockLocked(): Promise<boolean> {
+async function maybeRehandoutRemoteUnlockLocked(ctx?: EnrollContext): Promise<boolean> {
   if (!isParanoidFlagSet() || !isUnlocked() || isRotationInFlight() || !(await isRemoteUnlockEnrolled())) return false;
-  // Before anything costly: on a legacy salt deriving the registry key is a
-  // PBKDF2 (seconds on a phone) — and nothing can be done until the move.
   const salt = getCachedSalt();
   if (!salt || !isKeyringSalt(salt)) return false;
-  const backoff = (() => { try { return JSON.parse(readLocal(UPGRADE_BACKOFF_KEY) ?? 'null') as { failures: number; nextAt: number } | null; } catch { return null; } })();
-  if (backoff && Date.now() < backoff.nextAt) return false;
   const vault = await db.vault.get('vault');
   const listed = vault?.remoteUnlock?.approvers ?? [];
-  const local = await db.localSettings.get('local');
   if (listed.length === 0) return false;
-  const upgraded = listed.every((a) => a.caps?.includes(CAP_HPKE)) && !!local?.remoteUnlockRequestPsk?.current;
-  // Upgraded, and the approvers' invites sealed for this repository key: done.
-  if (upgraded && readLocal(HANDOUT_SALT_KEY) === salt) return false;
-  // A key staged by another hand-out (an interrupted removal: its target is
-  // still listed) is not this one's to hand out: the user's retry finishes it.
   const staged = await getStagedRukRaw();
-  if (staged && readLocal(UPGRADE_STAGED_KEY) !== '1') { staged.fill(0); return false; }
-  const c = await buildEnrollContext().catch(() => null);
+  const stagedByUpgrade = !!staged && readLocal(UPGRADE_STAGED_KEY) === '1';
+  if (staged && !stagedByUpgrade) { staged.fill(0); return false; } // another hand-out mid-way: the user's retry finishes it
+  const due = stagedByUpgrade
+    || readLocal(HANDOUT_SALT_KEY) !== salt
+    || !(await db.localSettings.get('local'))?.remoteUnlockRequestPsk?.current
+    || listed.some((a) => !a.caps?.includes(CAP_HPKE));
+  if (!due) { staged?.fill(0); return false; }
+  const backoff = (() => { try { return JSON.parse(readLocal(UPGRADE_BACKOFF_KEY) ?? 'null') as { failures: number; nextAt: number } | null; } catch { return null; } })();
+  if (backoff && Date.now() < backoff.nextAt) { staged?.fill(0); return false; }
+  const c = ctx ?? await buildEnrollContext().catch(() => null);
   if (!c || !keyringOf(c.macKey)) { staged?.fill(0); return false; }
-  const authentic = await readAuthenticRegistry(c.pat, c.repo, c.macKey);
-  const approvers = withCurrentCaps(stillEligible(listed, authentic), authentic);
-  // Someone left (turned Paranoid, new identity): that is the user's call to make, in Settings.
-  if (approvers.length !== listed.length || !approvers.every((a) => a.caps?.includes(CAP_HPKE))) { staged?.fill(0); return false; }
-  const identity = await ensureDeviceIdentity();
+  const ruk = staged ?? await getRukRaw();
+  if (!ruk) return false;
   try {
-    if (upgraded && !staged) {
-      // The same key again, sealed for the repository key in use now (a password
-      // change since the last hand-out, or invites sealed before the move).
-      const ruk = await getRukRaw();
-      if (!ruk) return false;
-      try {
-        for (const a of approvers) await deliverRuk(c, identity, a, ruk);
-      } finally {
-        ruk.fill(0);
-      }
-    } else {
-      const ruk = staged ?? crypto.getRandomValues(new Uint8Array(32));
-      try {
-        if (!staged) {
-          writeLocal(UPGRADE_STAGED_KEY, '1');
-          await stageNextRuk(ruk);
-        }
-        for (const a of approvers) await deliverRuk(c, identity, a, ruk);
-        await promoteNextRuk(ruk);
-        writeLocal(UPGRADE_STAGED_KEY, null);
-        await setRemoteApprovers(approvers);
-      } finally {
-        ruk.fill(0);
-      }
-    }
+    const authentic = await readAuthenticRegistry(c.pat, c.repo, c.macKey);
+    const approvers = withCurrentCaps(stillEligible(listed, authentic), authentic);
+    if (approvers.length !== listed.length) return false; // someone left: the user's call, in Settings
+    requireHpke(approvers);
+    const identity = await ensureDeviceIdentity();
+    for (const a of approvers) await deliverRuk(c, identity, a, ruk);
+    // The same key re-wrapped (or the staged one made current), with its request psk.
+    await promoteNextRuk(ruk);
+    await setRemoteApprovers(approvers);
   } catch (err) {
-    recordError('remoteUnlock.upgrade', err);
+    recordError('remoteUnlock.rehandout', err);
     const failures = (backoff?.failures ?? 0) + 1;
     writeLocal(UPGRADE_BACKOFF_KEY, JSON.stringify({ failures, nextAt: Date.now() + Math.min(24 * 3600_000, 15 * 60_000 * 2 ** (failures - 1)) }));
     return false;
+  } finally {
+    ruk.fill(0);
   }
+  writeLocal(UPGRADE_STAGED_KEY, null);
   writeLocal(UPGRADE_BACKOFF_KEY, null);
-  if (upgraded) return true; // a re-hand-out: no old files to clear
-  for (const path of [unlockReqPath(c.deviceId), unlockRespPath(c.deviceId)]) {
-    try {
-      const file = await getFile(c.pat, c.repo, path);
-      if (file) await deleteFile(c.pat, c.repo, path, file.sha);
-    } catch (err) {
-      recordError('remoteUnlock.upgradeCleanup', err);
-    }
-  }
-  await requestDefaultBranchSquash().catch((err) => recordError('remoteUnlock.upgradeSquash', err));
+  markHandedOut(salt);
   return true;
 }
 
@@ -894,7 +859,7 @@ export async function pollApproverInbox(pat: string, repo: string, deviceId: str
   const trustedByDeviceId = new Map(authentic.map((e) => [e.deviceId, e]));
 
   const consumedInviteIds = new Set<string>();
-  // ECIES decryption is async, so accepted entries are built here (outside the lock) and
+  // HPKE decryption is async, so accepted entries are built here (outside the lock) and
   // merged into the live map below; the merge re-checks presence against the fresh map.
   const toAdd: Record<string, ApproverEntry> = {};
   let accepted = 0;
@@ -931,31 +896,26 @@ export async function pollApproverInbox(pat: string, repo: string, deviceId: str
     const trusted = trustedByDeviceId.get(invite.fromDeviceId);
     if (!trusted || !invite.sig) continue;
     const hpke = isHpkeBlob(invite.rukHpke) ? invite.rukHpke : null;
-    if (!hpke && !invite.rukEcies) continue;
-    const sigOk = await verifyPayload(trusted.ecdsaPub, invite.sig, hpke
-      ? inviteBytesV2(deviceId, { fromDeviceId: invite.fromDeviceId, ts: invite.ts, rukHpke: hpke })
-      : inviteBytes(deviceId, { fromDeviceId: invite.fromDeviceId, ts: invite.ts, rukEcies: invite.rukEcies! }));
+    if (!hpke) continue; // an older build's (ECIES) invite: not read any more
+    const sigOk = await verifyPayload(trusted.ecdsaPub, invite.sig,
+      inviteBytesV2(deviceId, { fromDeviceId: invite.fromDeviceId, ts: invite.ts, rukHpke: hpke }));
     if (!sigOk) continue;
     try {
       let ruk: Uint8Array;
-      if (hpke) {
-        // psk mode needs this device's keyring (the same repository key): until
-        // this device has followed the repository there, the invite waits.
-        const psk = hpke.mode === 1 ? await invitePsk(key) : undefined;
-        if (hpke.mode === 1 && !psk) continue;
-        try {
-          ruk = await hpkeOpenWith(identity.ecdhPriv, identity.ecdhPub, hpke, inviteInfo(invite.fromDeviceId, deviceId, invite.ts), psk);
-        } catch (err) {
-          // Kept in the mailbox: sealed under a keyring this device does not hold
-          // (yet, or any more) — the protected device hands it out again once it
-          // follows the same repository key. Said, rather than swallowed.
-          recordError('remoteUnlock.inviteUnreadable', err);
-          continue;
-        } finally {
-          psk?.psk.fill(0);
-        }
-      } else {
-        ruk = await eciesDecrypt(identity.ecdhPriv, invite.rukEcies!);
+      // psk mode needs this device's keyring (the same repository key): until
+      // this device has followed the repository there, the invite waits.
+      const psk = hpke.mode === 1 ? await invitePsk(key) : undefined;
+      if (hpke.mode === 1 && !psk) continue;
+      try {
+        ruk = await hpkeOpenWith(identity.ecdhPriv, identity.ecdhPub, hpke, inviteInfo(invite.fromDeviceId, deviceId, invite.ts), psk);
+      } catch (err) {
+        // Kept in the mailbox: sealed under a keyring this device does not hold
+        // (yet, or any more) — the protected device hands it out again once it
+        // follows the same repository key. Said, rather than swallowed.
+        recordError('remoteUnlock.inviteUnreadable', err);
+        continue;
+      } finally {
+        psk?.psk.fill(0);
       }
       toAdd[invite.fromDeviceId] = { ruk: b64encode(ruk), ecdsaPub: trusted.ecdsaPub, name: trusted.name, acceptedTs: invite.ts };
       ruk.fill(0);
@@ -1425,19 +1385,14 @@ export async function requestRemoteUnlock(pat: string, repo: string, deviceId: s
   const k = crypto.getRandomValues(new Uint8Array(32));
   const nonce = crypto.randomUUID();
   const ts = Date.now();
-  // HPKE for an approver whose build speaks it, under each request psk this
-  // device holds (the current remote-unlock key's and, mid hand-out, the staged
-  // one's: the approver may hold either); ECIES for an older one.
+  // HPKE under each request psk this device holds (the current remote-unlock
+  // key's and, mid hand-out, the staged one's: the approver may hold either).
   const psks = [local?.remoteUnlockRequestPsk?.current, local?.remoteUnlockRequestPsk?.next].filter((p): p is string => !!p);
-  // All or nothing: an older approver drops a whole request that has an HPKE
-  // part for anyone (its reader takes every part for ECIES).
-  const hpke = psks.length > 0 && approvers.every((a) => a.caps?.includes(CAP_HPKE));
+  if (psks.length === 0 || !approvers.every((a) => a.caps?.includes(CAP_HPKE))) {
+    throw new Error('Remote unlock needs setting up again on this device (Settings → Security, once unlocked)');
+  }
   const kForApprover: Record<string, RequestKey> = {};
   for (const a of approvers) {
-    if (!hpke) {
-      kForApprover[a.deviceId] = await eciesEncryptTo(a.ecdhPub, k);
-      continue;
-    }
     const blobs: HpkeBlob[] = [];
     for (const p of psks) {
       const psk = b64decode(p);
@@ -1596,20 +1551,17 @@ function isWellFormedRequest(v: unknown): v is UnlockRequest {
   const r = v as Partial<UnlockRequest> | null;
   if (!r || typeof r !== 'object' || typeof r.fromDeviceId !== 'string' || typeof r.nonce !== 'string'
     || !Number.isFinite(r.ts) || typeof r.sig !== 'string' || !r.kForApprover || typeof r.kForApprover !== 'object') return false;
-  return Object.values(r.kForApprover).every((b) => !!b && typeof b === 'object' && ('hpke' in b
-    ? Array.isArray(b.hpke) && b.hpke.length > 0 && b.hpke.length <= 2 && b.hpke.every(isHpkeBlob)
-    : typeof (b as EciesBlob).ct === 'string' && typeof (b as EciesBlob).epk?.x === 'string'));
+  return Object.values(r.kForApprover).every((b) => !!b && typeof b === 'object'
+    && Array.isArray(b.hpke) && b.hpke.length > 0 && b.hpke.length <= 2 && b.hpke.every(isHpkeBlob));
 }
 
 /**
  * Approver: the session key `k` of a request, from this device's part of it —
- * HPKE under the request psk (derived from the remote-unlock key this device
- * holds), or ECIES from an older requester.
+ * HPKE under the request psk (derived from the remote-unlock key this device holds).
  */
 async function openRequestKey(
   identity: DeviceIdentity, blob: RequestKey, rukB64: string, fromDeviceId: string, myId: string, nonce: string,
 ): Promise<Uint8Array> {
-  if (!isHpkeRequestKey(blob)) return eciesDecrypt(identity.ecdhPriv, blob);
   const ruk = b64decode(rukB64);
   const psk = await requestPskFromRuk(ruk, fromDeviceId);
   ruk.fill(0);
@@ -1708,9 +1660,6 @@ export async function approveRemoteUnlock(pat: string, repo: string, fromDeviceI
   const k = await openRequestKey(identity, myBlob, entry.ruk, fromDeviceId, myId, req.nonce);
   try {
     const sessionKey = await importKekFromBytes(k);
-    // Answered in the format the requester's build reads: an ECIES request
-    // comes from a build without envelopes.
-    if (!isHpkeRequestKey(myBlob)) markLegacyWriteKey(sessionKey);
     const respBlob = await encryptBlob(sessionKey, entry.ruk, ctx('unlock-response', `${req.nonce}|${expectedDigest}`)); // entry.ruk is base64; recovered as base64 on the other end
     const ts = Date.now();
     const sig = await signPayload(identity.ecdsaPriv, responseBytes({ forNonce: req.nonce, fromApproverDeviceId: myId, ts, respBlob, requestDigest: expectedDigest }));
@@ -1830,35 +1779,6 @@ export async function publishOwnRegistryEntry(): Promise<boolean> {
   return true;
 }
 
-/**
- * Once per device, after a successful sync: seal the registry entries still
- * carrying a device name / Paranoid flag in the clear, then have the next sync
- * squash the default branch so the history that held them is no longer
- * reachable (GitHub collects it later, on its own schedule). Squashing once on every device, not just the
- * first to seal, also covers names an older build wrote in between. Needs the
- * sync password, so a locked Paranoid device waits for its next unlocked sync.
- * Residual: a registry whose only participating devices never run this build
- * keeps its names in the clear.
- */
-export async function maybeSealRegistry(pat: string, repo: string): Promise<void> {
-  const meta = await db.syncMeta.get('sync-meta');
-  if (!meta || meta.registrySealedAt) return;
-  // Only a device that takes part in the registry (it has published an entry)
-  // does it — and seals every entry, not just its own. The rest never touch the
-  // network for this, like the other after-sync housekeeping.
-  if (!(await db.localSettings.get('local'))?.deviceIdentity) return;
-  const done = () => db.syncMeta.update('sync-meta', { registrySealedAt: Date.now() });
-  // No registry, no names: nothing to seal (and no PBKDF2 on every sync).
-  if (!(await getFile(pat, repo, REGISTRY_PATH))) { await done(); return; }
-  const macKey = await getRegistryMacKey();
-  if (!macKey) return;
-  await sealLegacyRegistryEntries(pat, repo, macKey);
-  // Squashed by the next sync, not here: a squash right after this device's own
-  // write could read the branch before that write and force it back (the ref
-  // update is not compare-and-swap).
-  await requestDefaultBranchSquash();
-  await done();
-}
 
 let heartbeatBaseline: number | null = null;
 // After a failed attempt (offline, GitHub error) wait before the next one: each

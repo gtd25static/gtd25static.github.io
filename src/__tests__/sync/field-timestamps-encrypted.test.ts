@@ -6,13 +6,13 @@
 //
 // The compatibility cases matter as much as the property itself: devices update
 // at different times, and a v6 row must keep merging correctly on a v7 client.
-import { deriveKey, generateSalt, encryptEntity, decryptEntity, SENSITIVE_FIELDS } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, encryptEntity, decryptEntity, SENSITIVE_FIELDS } from '../../sync/crypto';
 import { runRemoteMigrations } from '../../sync/migrations';
 import { mergeEntity } from '../../sync/field-timestamps';
 import type { SyncData } from '../../db/models';
 
 let key: CryptoKey;
-beforeAll(async () => { key = await deriveKey('sync password for v7', generateSalt()); });
+beforeAll(async () => { key = await deriveKey('sync password for v7', generateSyncSalt()); });
 
 const task = () => ({
   id: 't1', listId: 'l1', status: 'todo', order: 0, createdAt: 1, updatedAt: 9,

@@ -1,19 +1,23 @@
 // Pure key primitives for the Paranoid Mode vault (no stateful side effects).
 //
 // Key hierarchy: a random data-encryption key (DEK) is wrapped by a
-// key-encryption key (KEK) derived from a passphrase (Argon2id, legacy PBKDF2),
-// from a WebAuthn PRF output, or handed over as a remote-unlock key. The same
-// DEK can be wrapped multiple times so any method unlocks it.
+// key-encryption key (KEK) derived from a passphrase (Argon2id), from a WebAuthn
+// PRF output, or handed over as a remote-unlock key. The same DEK can be wrapped
+// multiple times so any method unlocks it.
 //
-// Every wrap is bound to the slot it lives in (AES-GCM additional data), so a
-// wrap moved to another slot of the vault row fails to open there, instead of
-// changing what the passphrase that opens it means: swapping the two passphrase
-// slots used to turn the real passphrase into the secondary one and vice versa.
-// Wraps written before the binding existed (the raw DEK as base64 text, no
-// additional data) still open from any slot; vault.ts rewrites each one bound
-// the next time it holds the KEK that opens it.
+// A wrap is a v2 envelope (crypto/envelope.ts) bound to the slot it lives in, so
+// a wrap moved to another slot of the vault row fails to open there instead of
+// changing what the passphrase that opens it means.
+//
+// Wraps in the two formats from before envelopes are STILL READ, on purpose and
+// for good: a wrap is rewritten only when its KEK is at hand (vault.ts), and
+// slot 2 — the secondary passphrase — is never looked at otherwise, nor reported
+// by the encryption audit (that would describe it). Dropping these readers
+// would turn a secondary passphrase set long ago into a "wrong passphrase" that
+// counts toward the wipe. They are:
+//  - bound: base64(iv ‖ AES-GCM(raw DEK, aad = "gtd25-vault:<slot>") ‖ tag);
+//  - unbound (before slot binding): base64(iv ‖ AES-GCM(base64 text of the DEK) ‖ tag).
 
-import { decryptBlob, encryptBytes, encryptLegacyBytes, decryptLegacyBytes, writesLegacy, markLegacyWriteKey } from '../sync/crypto';
 import { ctx, isEnvelopeText, sealBytes, openBytes, envelopeBytesToText, textToEnvelopeBytes } from '../crypto/envelope';
 
 /** Where a wrap lives; each slot has its own binding. */
@@ -39,6 +43,29 @@ function base64ToBytes(b64: string): Uint8Array {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
+}
+
+// --- the pre-envelope wrap formats (see the header) ---
+
+async function legacyOpen(kek: CryptoKey, bytes: Uint8Array, aad?: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: bytes.slice(0, 12), ...(aad ? { additionalData: aad as BufferSource } : {}) },
+    kek,
+    bytes.slice(12) as BufferSource,
+  ));
+}
+
+async function legacySeal(kek: CryptoKey, plaintext: Uint8Array, aad?: Uint8Array): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, ...(aad ? { additionalData: aad as BufferSource } : {}) },
+    kek,
+    plaintext as BufferSource,
+  ));
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv);
+  out.set(ct, 12);
+  return bytesToBase64(out);
 }
 
 /** Fresh random AES-256-GCM data-encryption key. Extractable so it can be wrapped. */
@@ -69,42 +96,27 @@ export function isPreEnvelopeWrap(wrapped: string): boolean {
   return !isEnvelopeText(wrapped);
 }
 
-/**
- * Wrap the DEK with a KEK, bound to `slot` -> base64(iv||ciphertext), safe to
- * persist. Without a slot it writes the pre-binding format (only tests do that,
- * to seed the vaults of older builds).
- */
-export async function wrapDek(kek: CryptoKey, dek: CryptoKey, slot?: WrapSlot): Promise<string> {
-  if (!slot) return bytesToBase64(await encryptLegacyBytes(kek, new TextEncoder().encode(await exportDekRaw(dek))));
+/** Wrap the DEK with a KEK, bound to `slot` -> a v2 text envelope, safe to persist. */
+export async function wrapDek(kek: CryptoKey, dek: CryptoKey, slot: WrapSlot): Promise<string> {
   const raw = new Uint8Array(await crypto.subtle.exportKey('raw', dek));
   try {
-    // v2: a text envelope bound to the slot. Legacy: base64(iv ‖ ct), the slot as AAD.
-    if (!writesLegacy(kek)) return envelopeBytesToText(await sealBytes(kek, raw, ctx('wrap', slot)));
-    return bytesToBase64(await encryptBytes(kek, raw, ctx('wrap', slot), slotAad(slot)));
+    return envelopeBytesToText(await sealBytes(kek, raw, ctx('wrap', slot)));
   } finally {
     raw.fill(0);
   }
 }
 
 /**
- * Unwrap a wrapped-DEK blob with the KEK. Rejects if the KEK is wrong (AES-GCM
- * auth), or if a bound wrap sits in a slot it was not written for. A pre-binding
- * wrap opens from any slot.
+ * Unwrap a wrapped DEK with the KEK. Rejects if the KEK is wrong (AES-GCM auth),
+ * or if a bound wrap sits in a slot it was not written for. A pre-binding wrap
+ * opens from any slot.
  */
-export async function unwrapDek(kek: CryptoKey, wrapped: string, slot?: WrapSlot): Promise<CryptoKey> {
-  if (isEnvelopeText(wrapped)) {
-    if (!slot) throw new Error('A bound wrap needs its slot to open');
-    const raw = await openBytes(kek, textToEnvelopeBytes(wrapped), ctx('wrap', slot));
-    try {
-      return await importDekBytes(raw);
-    } finally {
-      raw.fill(0);
-    }
-  }
-  const bytes = base64ToBytes(wrapped);
-  if (bytes.length === LEGACY_WRAP_BYTES) return importDekRaw(await decryptBlob(kek, wrapped, ctx('wrap')));
-  if (!slot) throw new Error('A bound wrap needs its slot to open');
-  const raw = await decryptLegacyBytes(kek, bytes, slotAad(slot));
+export async function unwrapDek(kek: CryptoKey, wrapped: string, slot: WrapSlot): Promise<CryptoKey> {
+  const raw = isEnvelopeText(wrapped)
+    ? await openBytes(kek, textToEnvelopeBytes(wrapped), ctx('wrap', slot))
+    : isLegacyWrap(wrapped)
+      ? base64ToBytes(new TextDecoder().decode(await legacyOpen(kek, base64ToBytes(wrapped))))
+      : await legacyOpen(kek, base64ToBytes(wrapped), slotAad(slot));
   try {
     return await importDekBytes(raw);
   } finally {
@@ -116,17 +128,25 @@ export async function unwrapDek(kek: CryptoKey, wrapped: string, slot?: WrapSlot
  * A correctly-sized, unremovable garbage slot-2 blob (a throwaway DEK wrapped by
  * a throwaway KEK, bound to slot 2): no user passphrase can unwrap it, and it is
  * byte-shaped like a real secondary-passphrase wrap, so slot 2's contents never
- * reveal whether one is set up.
+ * reveal whether one is set up. With `like` (the slot 2 it replaces) it takes
+ * that one's format too: slot 2 never changes format on its own, so it must not
+ * change it here either (see vault-reinit).
  */
 export async function generateGarbageSlot(like?: string): Promise<string> {
   const [kek, dek] = await Promise.all([
     crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']),
     generateDek(),
   ]);
-  // Shaped like `like` (the slot 2 it replaces) when given: a slot 2 that never
-  // changes format on its own must not change it here either (see vault-reinit).
-  if (like !== undefined && isLegacyWrap(like)) return wrapDek(kek, dek); // from before slot binding
-  if (like !== undefined && isPreEnvelopeWrap(like)) markLegacyWriteKey(kek); // bound, before envelopes
+  if (like !== undefined && isPreEnvelopeWrap(like)) {
+    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', dek));
+    try {
+      return isLegacyWrap(like)
+        ? await legacySeal(kek, te.encode(bytesToBase64(raw))) // from before slot binding
+        : await legacySeal(kek, raw, slotAad('slot2'));
+    } finally {
+      raw.fill(0);
+    }
+  }
   return wrapDek(kek, dek, 'slot2');
 }
 

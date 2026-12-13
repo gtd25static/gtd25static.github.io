@@ -44,12 +44,7 @@ import {
   CHANGELOG_FILE,
 } from '../../sync/sync-engine';
 import {
-  deriveKey,
-  generateSalt,
-  cacheEncryptionKey,
-  encryptSyncData,
-  createVerifier,
-  encryptChangeEntries,
+  deriveKey, generateSyncSalt, cacheEncryptionKey, encryptSyncData, createVerifier, encryptChangeEntries,
 } from '../../sync/crypto';
 import { clearErrorLog, getErrorLog } from '../../lib/diagnostics';
 
@@ -62,7 +57,7 @@ let testKey: CryptoKey;
 let testSalt: string;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

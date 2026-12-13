@@ -23,8 +23,8 @@ import {
   getRef, createRef, updateRef, getCommit, getTree, createTree, createCommit, createBlobBase64,
   type GitTreeEntry,
 } from './github-api';
-import { encryptBytes, decryptBytes, decryptLegacyBytes, getCachedEncryptionKey, writesLegacy } from './crypto';
-import { ctx, isEnvelopeBytes, envelopeAad, envelopeHeader, envelopeSuite } from '../crypto/envelope';
+import { encryptBytes, decryptBytes, getCachedEncryptionKey } from './crypto';
+import { ctx, envelopeAad, envelopeHeader, envelopeSuite } from '../crypto/envelope';
 import { SUITE_AES256GCM, SUITE_STREAM_AES256GCM } from '../crypto/suites';
 import { keyringBits, keyringOf } from '../crypto/keys';
 import { cobblestoneDecrypt, cobblestoneEncrypt } from '../crypto/stream';
@@ -125,17 +125,9 @@ async function cacheBlobLocalBestEffort(blobId: string, plaintext: Uint8Array): 
   }
 }
 
-// --- Binding a file's bytes to its id ---
-
-/**
- * AES-GCM additional data for a shared file's bytes on the wire: its id. Without
- * it, whoever can write the repository could swap two files' bytes (or put a
- * deleted file's bytes back under another's name) and each would open as the
- * other; now that fails to decrypt instead.
- */
-export function blobAad(blobId: string): Uint8Array {
-  return new TextEncoder().encode(`sharedBlob:${blobId}`);
-}
+// A file's bytes are bound to its id (the envelope's context, or the chunked
+// encryption's): whoever can write the repository cannot swap two files' bytes,
+// or put a deleted file's bytes back under another's name.
 
 // --- Size padding on the wire ---
 // A file's exact size, readable off its upload by anyone inspecting the traffic,
@@ -144,8 +136,7 @@ export function blobAad(blobId: string): Uint8Array {
 // Metadata Leakage from Encrypted Files and Communication with PURBs", 2019): the
 // length then reveals O(log log n) bits, for at most 6.25% more bytes above the
 // 4 KiB floor (3.1% from 64 KiB). Everything up to the floor — snippets, small
-// files — uploads at the same size. Padded files carry their own AAD, so a build
-// that predates padding fails to open one instead of showing the padding.
+// files — uploads at the same size.
 
 const MIN_PADDED_BYTES = 4096;
 const LENGTH_PREFIX_BYTES = 4;
@@ -160,10 +151,6 @@ function padme(length: number): number {
 /** Length of the framed, padded plaintext for a file of `size` bytes. */
 export function paddedLength(size: number): number {
   return padme(Math.max(MIN_PADDED_BYTES, size + LENGTH_PREFIX_BYTES));
-}
-
-function blobAadV2(blobId: string): Uint8Array {
-  return new TextEncoder().encode(`sharedBlob:v2:${blobId}`);
 }
 
 // --- v2: chunked (Cobblestone-128) under a key of the sync keyring ---
@@ -203,7 +190,6 @@ export function sealedBlobLength(size: number): number {
 /** True when `bytes` (which open to `plainLength` bytes) are already in the format `key` writes now. */
 export function isCurrentSealedBlob(key: CryptoKey, bytes: Uint8Array, plainLength: number): boolean {
   const framed = paddedLength(plainLength);
-  if (writesLegacy(key)) return !isEnvelopeBytes(bytes) && bytes.length === framed + 12 + TAG;
   if (keyringOf(key)) return envelopeSuite(bytes) === SUITE_STREAM_AES256GCM && bytes.length === sealedBlobLength(plainLength);
   return envelopeSuite(bytes) === SUITE_AES256GCM && bytes.length === 4 + 12 + framed + TAG;
 }
@@ -213,18 +199,16 @@ export async function sealSharedBlob(key: CryptoKey, plaintext: Uint8Array, blob
   const framed = new Uint8Array(paddedLength(plaintext.length));
   new DataView(framed.buffer).setUint32(0, plaintext.length);
   framed.set(plaintext, LENGTH_PREFIX_BYTES);
-  if (!writesLegacy(key)) {
-    const streamKey = await streamKeyFor(key);
-    if (streamKey) {
-      try {
-        const head = envelopeHeader(SUITE_STREAM_AES256GCM);
-        return concatBytes(head, await cobblestoneEncrypt(streamKey, framed, envelopeAad(head, ctx('shared-blob', blobId))));
-      } finally {
-        streamKey.fill(0);
-      }
+  const streamKey = await streamKeyFor(key);
+  if (streamKey) {
+    try {
+      const head = envelopeHeader(SUITE_STREAM_AES256GCM);
+      return concatBytes(head, await cobblestoneEncrypt(streamKey, framed, envelopeAad(head, ctx('shared-blob', blobId))));
+    } finally {
+      streamKey.fill(0);
     }
   }
-  return encryptBytes(key, framed, ctx('shared-blob', blobId), blobAadV2(blobId));
+  return encryptBytes(key, framed, ctx('shared-blob', blobId));
 }
 
 async function openStream(key: CryptoKey, bytes: Uint8Array, blobId: string): Promise<Uint8Array> {
@@ -238,47 +222,18 @@ async function openStream(key: CryptoKey, bytes: Uint8Array, blobId: string): Pr
 }
 
 /**
- * Open a shared file's bytes from the wire: v2 (chunked, or single-shot), padded
- * (since 2026-10-04), bound to its id without padding, or — written before
- * 2026-10-03 — unbound. Older files gain the current format at the next
- * sync-key change, which re-encrypts them all.
+ * Open a shared file's bytes from the wire — chunked (under a keyring key) or
+ * single-shot, framed and padded, bound to its id — and unframe them.
  */
 export async function decryptSharedBlob(key: CryptoKey, bytes: Uint8Array, blobId: string): Promise<Uint8Array> {
-  let framed: Uint8Array | null = null;
-  if (envelopeSuite(bytes) === SUITE_STREAM_AES256GCM) {
-    try {
-      framed = await openStream(key, bytes, blobId);
-    } catch {
-      // Not openable as chunked v2: a legacy file whose IV began so is tried below.
-    }
-  }
-  if (!framed && isEnvelopeBytes(bytes)) {
-    // v2: always framed and padded, bound to its id; a failure here is final
-    // unless the bytes are a legacy file whose random IV began with the magic.
-    try {
-      framed = await decryptBytes(key, bytes, ctx('shared-blob', blobId), blobAadV2(blobId));
-    } catch {
-      // Not openable as v2 (nor as a padded legacy file): the older formats below.
-    }
-  } else if (!framed) {
-    try {
-      framed = await decryptLegacyBytes(key, bytes, blobAadV2(blobId));
-    } catch {
-      // Not a padded file: try the older formats below.
-    }
-  }
-  if (framed) {
-    const length = framed.length >= LENGTH_PREFIX_BYTES
-      ? new DataView(framed.buffer, framed.byteOffset).getUint32(0)
-      : Infinity;
-    if (length > framed.length - LENGTH_PREFIX_BYTES) throw new Error('Shared file has an invalid length');
-    return framed.slice(LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + length);
-  }
-  try {
-    return await decryptLegacyBytes(key, bytes, blobAad(blobId));
-  } catch {
-    return decryptLegacyBytes(key, bytes);
-  }
+  const framed = envelopeSuite(bytes) === SUITE_STREAM_AES256GCM
+    ? await openStream(key, bytes, blobId)
+    : await decryptBytes(key, bytes, ctx('shared-blob', blobId));
+  const length = framed.length >= LENGTH_PREFIX_BYTES
+    ? new DataView(framed.buffer, framed.byteOffset).getUint32(0)
+    : Infinity;
+  if (length > framed.length - LENGTH_PREFIX_BYTES) throw new Error('Shared file has an invalid length');
+  return framed.slice(LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + length);
 }
 
 // --- Local at-rest cache (DEK when Paranoid on, plaintext otherwise) ---

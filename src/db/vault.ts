@@ -9,15 +9,12 @@
 
 import { db } from './index';
 import {
-  generateSalt, createVerifier, checkVerifier, writesLegacy,
+  generateSalt, createVerifier, checkVerifier,
   encryptBlob, decryptBlob, clearEncryptionKey, setSyncKeyCacheGuard,
 } from '../sync/crypto';
-import { deriveVaultKek, DEFAULT_ARGON2, LEGACY_KDF, type KdfParams } from './vault-kdf';
-import { generateDek, wrapDek, unwrapDek, importKekFromBytes, generateGarbageSlot, isLegacyWrap, isPreEnvelopeWrap } from './vault-crypto';
-import { ctx } from '../crypto/envelope';
-import { writesV2 } from '../crypto/suites';
-import { publishCryptoMigration } from '../crypto/migration-progress';
-import { resealAtRest, countLegacyAtRest } from './vault-reseal';
+import { deriveVaultKek, DEFAULT_ARGON2, type KdfParams } from './vault-kdf';
+import { generateDek, wrapDek, unwrapDek, importKekFromBytes, generateGarbageSlot, isPreEnvelopeWrap } from './vault-crypto';
+import { ctx, isEnvelopeText } from '../crypto/envelope';
 import { setVaultKeyProvider } from './vault-middleware';
 import { encryptAllAtRest, decryptAllAtRest, countUnreadableAtRest, rewriteLegacyAtRestRows } from './vault-migration';
 import { withSyncLock } from '../sync/sync-lock';
@@ -372,7 +369,6 @@ export async function enableParanoid(passphrase: string, idleMinutes = DEFAULT_I
   // are rewritten below and get ciphertext back (which crashed them). Reload them
   // now that the flag is up, so they come back at the lock screen.
   signalOtherTabs({ type: 'reload' });
-  markFormatAnnounced(); // the vault this build just wrote is in the current format; the others were told
 
   try {
     await inCriticalSection(() => completeEnable()); // not cut short by an update's reload
@@ -594,7 +590,7 @@ async function openPassphraseSlot(vault: Vault, typed: string, errorLabel?: stri
   for (const passphrase of passphraseCandidates(typed)) {
     let kek: CryptoKey;
     try {
-      kek = await deriveVaultKek(passphrase, vault.passSalt, vault.kdf ?? LEGACY_KDF);
+      kek = await deriveVaultKek(passphrase, vault.passSalt, vault.kdf);
     } catch (err) {
       if (!errorLabel) throw err;
       // E.g. WebAssembly (Argon2id) unavailable. Record the real cause for
@@ -625,27 +621,15 @@ async function doUnlockWithPassphrase(typed: string): Promise<boolean> {
   // to decoy content and finishes as a completely normal 'passphrase' unlock.
   if (match.slot === 'slot2') return applySecondaryUnlock(vault, match.dek, match.kek);
 
-  // The passphrase that opened slot 1 — what a re-wrap below must use, not the
-  // stray whitespace around it.
-  const { kek, dek, passphrase } = match;
+  const { kek, dek } = match;
   if (!(await finishUnlock(vault, dek, 'passphrase'))) {
     // Only a wrong credential counts toward the wipe tripwire (see UnlockFailureReason).
     if (lastUnlockFailure === 'wrong-credential') await registerFailedAttempt();
     return false;
   }
-  // Transparently upgrade a legacy PBKDF2 vault to Argon2id now that we hold the
-  // passphrase (rewrapPassphrase no-ops if a resumed disable tore the vault down).
-  // Opportunistic hardening only: a failed re-wrap (WASM blocked by CSP, Argon2's
-  // 64 MiB refused, …) must never turn an already-successful unlock into an error.
-  if ((vault.kdf?.algo ?? 'pbkdf2') !== DEFAULT_ARGON2.algo) {
-    try {
-      await rewrapPassphrase(passphrase);
-    } catch (err) {
-      recordError('vault.kdfUpgrade', err);
-    }
-  } else if (wrapNeedsRewrite(vault.dekWrappedByPass, kek)) {
-    // Same spirit: a slot-1 wrap from before slot binding, or in an older format,
-    // is rewritten now that its KEK is in hand (the KDF upgrade above rewrites it anyway).
+  // A slot-1 wrap in an older format is rewritten now that its KEK is in hand.
+  // Opportunistic: a failed re-wrap never turns a successful unlock into an error.
+  if (isPreEnvelopeWrap(vault.dekWrappedByPass)) {
     try {
       await db.vault.update('vault', { dekWrappedByPass: await wrapDek(kek, dek, 'slot1') });
     } catch (err) {
@@ -665,23 +649,11 @@ async function applySecondaryUnlock(vault: Vault, realDek: CryptoKey, secondaryK
   // Another tab may be open and unlocked with the real key: it would keep showing
   // the real content and write rows under a key about to stop existing. Lock it
   // first. (A normal unlock sends nothing — only this path makes their key stale.)
-  // As any first unlock of this build does: tabs of an older build reload first.
-  if (writesV2()) announceFormatToOtherTabs();
   signalOtherTabs({ type: 'lock' });
   rekeying = true;
-  // The first unlock of this build after an update re-seals this device with a
-  // progress dialog (resealIfNeeded); this path rewrites everything anyway, and
-  // must look the same — the same dialog, for the same count, while it runs.
-  let lookAlike = 0;
-  try {
-    if (writesV2() && (await db.localSettings.get('local'))?.atRestFormat !== 2) lookAlike = await countLegacyAtRest();
-  } catch { /* no dialog then */ }
-  if (lookAlike > 0) publishCryptoMigration({ kind: 'device', done: 0, total: lookAlike });
   try {
     currentDek = realDek; // make the real DEK the middleware read-key for the re-key
     const newDek = await reinitVaultWithPlaceholders(vault, realDek, secondaryKek);
-    if (lookAlike > 0) publishCryptoMigration({ kind: 'device', done: lookAlike, total: lookAlike });
-    if (writesV2()) await patchLocalSettings({ atRestFormat: 2 }).catch(() => { /* the next unlock scans once */ });
     currentDek = null;
     rekeying = false; // from here on, locks behave as during any other unlock
     const lockAskedMeanwhile = lockDeferredByRekey;
@@ -707,7 +679,6 @@ async function applySecondaryUnlock(vault: Vault, realDek: CryptoKey, secondaryK
   } finally {
     rekeying = false;
     lockDeferredByRekey = false; // a failed unlock leaves the vault locked anyway
-    if (lookAlike > 0) publishCryptoMigration(null);
   }
 }
 
@@ -727,15 +698,9 @@ export async function setSecondaryPassphrase(duressPassphrase: string): Promise<
 
   const vault = await db.vault.get('vault');
   if (!vault) throw new Error('Vault not found');
-  // Slot 2 is wrapped under this vault's salt + KDF. A legacy PBKDF2 vault moves to
-  // Argon2id (with a new salt) the next time the main passphrase unlocks it, which
-  // would leave slot 2 unopenable — failing as a wrong passphrase exactly when used.
-  if ((vault.kdf?.algo ?? 'pbkdf2') !== DEFAULT_ARGON2.algo) {
-    throw new Error('Lock and unlock once with your main passphrase first, then set the secondary passphrase');
-  }
   let kek: CryptoKey;
   try {
-    kek = await deriveVaultKek(trimmed, vault.passSalt, vault.kdf ?? LEGACY_KDF);
+    kek = await deriveVaultKek(trimmed, vault.passSalt, vault.kdf);
   } catch (err) {
     // E.g. WebAssembly (Argon2id) unavailable. Record the real cause for
     // diagnostics; surface a message the settings toast can show as-is.
@@ -939,7 +904,7 @@ async function doUnlockWithSecurityKey(): Promise<boolean> {
       dek = await unwrapDek(kek, k.dekWrappedByPrf, `prf:${k.credentialId}`);
     } catch { continue; /* not this credential — try the next */ }
     const ok = await finishUnlock(vault, dek, 'securityKey');
-    if (ok && wrapNeedsRewrite(k.dekWrappedByPrf, kek)) {
+    if (ok && isPreEnvelopeWrap(k.dekWrappedByPrf)) {
       // Rewrite a wrap from before slot binding bound to its credential, now that
       // its KEK is in hand. Opportunistic: never fails the unlock.
       try {
@@ -965,72 +930,20 @@ async function doUnlockWithSecurityKey(): Promise<boolean> {
 
 // Shared tail of every unlock path: verify the DEK, hydrate in-memory state,
 // resume any interrupted migration, and notify subscribers.
-/**
- * A wrap worth rewriting now that its KEK is in hand: one from before slot
- * binding, or one in a format older than what this KEK writes now. Opportunistic
- * everywhere it is used: a failed rewrite never fails the unlock.
- */
-function wrapNeedsRewrite(wrapped: string, kek: CryptoKey): boolean {
-  return isLegacyWrap(wrapped) || (isPreEnvelopeWrap(wrapped) && !writesLegacy(kek));
-}
-
-// Set once a tab of this build has told the others to reload (see below).
-const FORMAT_ANNOUNCED_KEY = 'gtd25-format';
-
-/**
- * Before this device first writes the current at-rest format: every other tab
- * of the app is told to lock and reload (a message older builds already obey).
- * A tab still running an older build would read a rewritten wrap or check value
- * as a wrong passphrase — and count it toward the wipe. Reloaded, it runs this
- * build (the service worker serving this one is the active one). Once per device.
- */
-function announceFormatToOtherTabs(): void {
-  try {
-    if (localStorage.getItem(FORMAT_ANNOUNCED_KEY) === '2') return;
-    signalOtherTabs({ type: 'reload' });
-    markFormatAnnounced();
-  } catch { /* no storage: the message is sent again next time, harmlessly */ }
-}
-
-function markFormatAnnounced(): void {
-  try { localStorage.setItem(FORMAT_ANNOUNCED_KEY, '2'); } catch { /* see above */ }
-}
-
-/**
- * Re-seal this device's at-rest ciphertext in the current format (same DEK;
- * see vault-reseal.ts), with the keep-the-window-open dialog while it runs.
- * Inside the unlock, before the app is shown. Never fails the unlock: what is
- * left is done at the next one.
- */
-async function resealIfNeeded(dek: CryptoKey): Promise<void> {
-  if (!writesV2()) return;
-  // Once per device: after a full pass nothing at rest is written in an older
-  // format any more, so later unlocks neither scan (cached files can weigh tens
-  // of MB) nor flash the dialog for items the DEK cannot open.
-  if ((await db.localSettings.get('local'))?.atRestFormat === 2) return;
-  try {
-    if ((await countLegacyAtRest()) > 0) {
-      publishCryptoMigration({ kind: 'device', done: 0, total: 1 });
-      await resealAtRest(dek, ({ done, total }) => publishCryptoMigration({ kind: 'device', done, total }));
-    }
-    await patchLocalSettings({ atRestFormat: 2 });
-  } catch (err) {
-    recordError('vault.reseal', err);
-  } finally {
-    publishCryptoMigration(null);
-  }
-}
-
 async function finishUnlock(vault: Vault, dek: CryptoKey, method: UnlockMethod = 'passphrase'): Promise<boolean> {
   lastUnlockFailure = null;
+  // A check value from before envelopes (a device that skipped the builds that
+  // re-sealed it) is no longer read. The DEK came out of an authenticated unwrap,
+  // so the credential was right: never let that count toward the wipe.
+  if (!isEnvelopeText(vault.verifier)) {
+    recordError('vault.unlock', new Error('The vault was written by a version of the app too old to open directly'));
+    lastUnlockFailure = 'corrupt-vault';
+    return false;
+  }
   if (!(await checkVerifier(dek, vault.verifier, 'vault'))) {
     lastUnlockFailure = 'wrong-credential';
     return false;
   }
-  // Before anything below writes at rest (a resumed enable, the row rewrites,
-  // the re-seal, a wrap rewrite): tabs of an older build reload first.
-  if (writesV2()) announceFormatToOtherTabs();
-
   // Validate ALL required vault secrets into locals BEFORE making the DEK live, so a
   // corrupt secrets blob aborts the unlock without leaving the DEK resident while the
   // UI still believes the vault is locked (ACR-008).
@@ -1097,9 +1010,6 @@ async function finishUnlock(vault: Vault, dek: CryptoKey, method: UnlockMethod =
       .then(() => patchLocalSettings({ atRestRewrittenAt: Date.now() }))
       .catch((err) => recordError('vault.atRestRewrite', err));
   }
-
-  // Once per format change: everything the DEK encrypts here, in the current format.
-  await resealIfNeeded(dek);
 
   // Backfill a uniform garbage slot 2 for vaults enabled before duress existed,
   // so its presence never signals whether duress is configured. A silent failure
@@ -1301,7 +1211,7 @@ async function doUnlockWithRemoteKey(rukRaw: Uint8Array): Promise<boolean> {
   const ok = await finishUnlock(vault, dek, 'remote');
   // Rebinding a legacy main wrap uses the key presented — only if that key IS
   // the main one (a staged key would replace it, locking out its holders).
-  if (ok && fromMainSlot && vault.dekWrappedByRuk && wrapNeedsRewrite(vault.dekWrappedByRuk, kek)) {
+  if (ok && fromMainSlot && vault.dekWrappedByRuk && isPreEnvelopeWrap(vault.dekWrappedByRuk)) {
     // Bind a pre-binding wrap to its slot now that its KEK is in hand (see vault-crypto).
     try {
       await db.vault.update('vault', { dekWrappedByRuk: await wrapDek(kek, dek, 'ruk') });
@@ -1362,22 +1272,19 @@ export async function clearRemoteUnlock(): Promise<void> {
  * Re-wrap the DEK under a (possibly new) passphrase. The salt and KDF stay as they
  * are: slot 2 (the secondary passphrase) is wrapped under a KEK derived from them
  * and can't be re-wrapped without that passphrase, so a fresh salt here silently
- * turned it into a wrong passphrase. Only a legacy PBKDF2 vault moves to a new salt
- * and the current Argon2id params — setSecondaryPassphrase refuses those vaults, so
- * no slot 2 depends on what changes.
+ * turned it into a wrong passphrase.
  */
 async function rewrapPassphrase(passphrase: string): Promise<void> {
   if (!currentDek) return;
   const vault = await db.vault.get('vault');
   if (!vault) return;
-  const upgrading = (vault.kdf?.algo ?? 'pbkdf2') !== DEFAULT_ARGON2.algo;
-  const passSalt = upgrading ? generateSalt() : vault.passSalt;
-  const kdf = upgrading ? kdfParams : (vault.kdf ?? kdfParams);
+  const { passSalt } = vault;
+  const kdf = vault.kdf ?? kdfParams;
   const kek = await deriveVaultKek(passphrase, passSalt, kdf);
   // Same salt and KDF as slot 2: a new main passphrase equal to the secondary one
   // would open both slots — slot 1 first, so the secondary would silently stop
   // doing its job. Only its owner can trip this, so saying so reveals nothing.
-  if (!upgrading && vault.wrappedDek2 && await opensSlot(kek, vault.wrappedDek2, 'slot2')) {
+  if (vault.wrappedDek2 && await opensSlot(kek, vault.wrappedDek2, 'slot2')) {
     throw new Error('Choose a passphrase different from your secondary passphrase');
   }
   const dekWrappedByPass = await wrapDek(kek, currentDek, 'slot1');

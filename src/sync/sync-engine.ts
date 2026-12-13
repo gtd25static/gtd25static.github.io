@@ -2198,21 +2198,14 @@ async function runSync(manual = false, pushLimit?: number): Promise<number> {
       recordError('sync.historyCompaction', err);
     });
 
-    // Fire-and-forget: a repository still on a legacy sync salt is moved to the
-    // current format (crypto-migration.ts) — after this sync has released its
-    // lock, since the move syncs and takes the lock itself.
+    // Fire-and-forget: what a key change leaves behind (crypto-migration.ts) —
+    // after this sync has released its lock, since the work there syncs and
+    // takes the lock itself.
     setTimeout(() => {
       import('./crypto-migration').then((m) => m.afterSync()).catch((err) => {
         recordError('sync.cryptoMigration', err);
       });
     }, 0);
-
-    // Fire-and-forget, once per device: seal device names / Paranoid flags the
-    // registry still holds in the clear, and squash the history that held them.
-    // (Imported lazily: a static import would close more module cycles through db/vault.)
-    import('./remote-unlock').then((m) => m.maybeSealRegistry(creds.pat, creds.repo)).catch((err) => {
-      recordError('sync.registrySeal', err);
-    });
 
     return remaining;
   } catch (err) {
@@ -2514,8 +2507,6 @@ interface ForcePushOptions {
    *  carry the remote changelog over re-encrypted from this old key instead of
    *  emptying it — what other devices pushed meanwhile is kept. */
   rekeyChangelogFrom?: CryptoKey;
-  /** No "Force push complete" toast (the automatic move to the current format). */
-  quiet?: boolean;
 }
 
 /**
@@ -2667,7 +2658,7 @@ export async function forcePushHoldingLock(options: ForcePushOptions = {}): Prom
     lastSyncCompletedAt = Date.now();
     reportProgress('done', 'Sync complete', 1.0);
     notifySyncSuccess();
-    if (!options.quiet) toast('Force push complete', 'success');
+    toast('Force push complete', 'success');
     return localData;
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return null;

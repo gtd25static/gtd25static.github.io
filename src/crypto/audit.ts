@@ -1,8 +1,7 @@
 // Encryption audit: which format every ciphertext this device and its sync
 // repository hold is in — the v2 envelope (crypto/envelope.ts) or a legacy,
-// header-less one. The migration is done when nothing legacy is left; the
-// release that drops the legacy readers waits for a clean report from every
-// device (see suites.ts, ACCEPT_LEGACY).
+// header-less one. A clean report from every device was what allowed the
+// legacy readers to go (2026-12-13, see suites.ts); kept to show it stays so.
 //
 // Read-only. Local rows are read straight from IndexedDB (no middleware: the
 // point is the bytes on disk, and no decryption happens). It reports counts
@@ -55,7 +54,7 @@ function isV2(bytes: Uint8Array): boolean {
 /**
  * Format of stored ciphertext bytes. A legacy blob whose random IV happens to
  * begin with the envelope header (about 1 in 2^31 with a known suite byte) is
- * counted as v2 — and still opens, through the legacy fallback.
+ * counted as v2 (and fails to open: no legacy reader is left).
  */
 export function classifyBytes(value: unknown): Format | null {
   if (!(value instanceof Uint8Array) && !(value instanceof ArrayBuffer)) return null;

@@ -4,9 +4,10 @@ vi.mock('../../sync/github-api', async () => (await import('../helpers/fake-repo
 
 import { resetSyncState, setupSyncCredentials } from '../helpers/sync-helpers';
 import { fakeRepo } from '../helpers/fake-repo';
-import { deriveKey, generateSalt, cacheEncryptionKey, encryptLegacyBytes, decryptLegacyBytes } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, cacheEncryptionKey, encryptBytes } from '../../sync/crypto';
+import { ctx } from '../../crypto/envelope';
 import {
-  paddedLength, sealSharedBlob, decryptSharedBlob, blobAad, uploadSharedBlob, blobPath, BLOB_BRANCH,
+  paddedLength, sealedBlobLength, sealSharedBlob, decryptSharedBlob, uploadSharedBlob, blobPath, BLOB_BRANCH,
   sharedBlobDownloadTimeoutMs,
 } from '../../sync/shared-blobs';
 
@@ -19,7 +20,7 @@ let key: CryptoKey;
 const bytes = (n: number) => new Uint8Array(n).map((_, i) => (i * 31 + n) & 255);
 
 beforeAll(async () => {
-  key = await deriveKey('sync password', generateSalt());
+  key = await deriveKey('sync password', generateSyncSalt());
 });
 
 describe('paddedLength', () => {
@@ -48,23 +49,11 @@ describe('sealSharedBlob / decryptSharedBlob', () => {
   it.each([0, 1, 4092, 4093, 1_000_000])('round-trips %i bytes', async (n) => {
     const plain = bytes(n);
     const sealed = await sealSharedBlob(key, plain, 'id1');
-    expect(sealed.length).toBe(paddedLength(n) + 28);
+    expect(sealed.length).toBe(sealedBlobLength(n)); // chunked, under a keyring key
     const opened = await decryptSharedBlob(key, sealed, 'id1');
     // Byte loop, not toEqual: a deep compare of a megabyte crawls under load.
     expect(opened.length).toBe(n);
     expect(opened.every((b, i) => b === plain[i])).toBe(true);
-  });
-
-  it('still opens files written before padding (bound, and before that unbound)', async () => {
-    const plain = bytes(100);
-    expect(await decryptSharedBlob(key, await encryptLegacyBytes(key, plain, blobAad('id1')), 'id1')).toEqual(plain);
-    expect(await decryptSharedBlob(key, await encryptLegacyBytes(key, plain), 'id1')).toEqual(plain);
-  });
-
-  it('does not open as an unpadded file, so an older version fails cleanly instead of showing padding', async () => {
-    const sealed = await sealSharedBlob(key, bytes(100), 'id1');
-    await expect(decryptLegacyBytes(key, sealed, blobAad('id1'))).rejects.toBeTruthy();
-    await expect(decryptLegacyBytes(key, sealed)).rejects.toBeTruthy();
   });
 
   it('stays bound to its id', async () => {
@@ -75,7 +64,7 @@ describe('sealSharedBlob / decryptSharedBlob', () => {
   it('rejects a frame whose length runs past its end', async () => {
     const framed = new Uint8Array(4096);
     new DataView(framed.buffer).setUint32(0, 5000);
-    const forged = await encryptLegacyBytes(key, framed, new TextEncoder().encode('sharedBlob:v2:id1'));
+    const forged = await encryptBytes(key, framed, ctx('shared-blob', 'id1'));
     await expect(decryptSharedBlob(key, forged, 'id1')).rejects.toThrow();
   });
 });
@@ -85,7 +74,7 @@ describe('uploads', () => {
     await resetSyncState();
     fakeRepo.reset();
     await setupSyncCredentials();
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     cacheEncryptionKey(key, salt);
   });
 
@@ -94,7 +83,7 @@ describe('uploads', () => {
     await uploadSharedBlob('larger', bytes(3000));
     const small = fakeRepo.readBytes(blobPath('small'), BLOB_BRANCH)!;
     const larger = fakeRepo.readBytes(blobPath('larger'), BLOB_BRANCH)!;
-    expect(small.length).toBe(4096 + 28);
+    expect(small.length).toBe(sealedBlobLength(10));
     expect(larger.length).toBe(small.length);
   });
 });

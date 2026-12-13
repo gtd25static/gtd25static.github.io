@@ -6,7 +6,7 @@ import { enableParanoid, getDEK, __resetVaultStateForTests } from '../../db/vaul
 import { setMigrationBypass } from '../../db/vault-middleware';
 import { getLocalSnapshot } from '../../sync/sync-engine';
 import {
-  deriveKey, generateSalt, encryptSyncData, decryptSyncData, decryptEntity,
+  deriveKey, generateSyncSalt, encryptSyncData, decryptSyncData, decryptEntity,
 } from '../../sync/crypto';
 import type { Task, TaskList } from '../../db/models';
 
@@ -52,7 +52,7 @@ describe('paranoid <-> non-paranoid cross-compatibility', () => {
     expect(snapshot.tasks[0].title).toBe('Top secret');
 
     // ... then encrypts the WIRE with the sync key, which is independent of the DEK.
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const syncKey = await deriveKey(SHARED_SYNC_PW, salt);
     const wire = await encryptSyncData(syncKey, snapshot);
 
@@ -74,7 +74,7 @@ describe('paranoid <-> non-paranoid cross-compatibility', () => {
   it('a paranoid device ingests a non-paranoid payload and stores it encrypted at rest', async () => {
     // Wire payload as a paranoid-OFF device would emit it: plaintext rows
     // encrypted with the shared sync key only.
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const syncKey = await deriveKey(SHARED_SYNC_PW, salt);
     const now = Date.now();
     const plainSnapshot = {

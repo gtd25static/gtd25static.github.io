@@ -10,7 +10,7 @@ import { db } from '../../db';
 import type { SyncData, TaskList } from '../../db/models';
 import { resetSyncState, setupSyncCredentials, makeChangeEntry } from '../helpers/sync-helpers';
 import { fakeRepo, fakeGitHubApi } from '../helpers/fake-repo';
-import { deriveKey, generateSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
 import { joinRepository, syncNow, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
 import { getPendingIds } from '../../sync/change-log';
 import { PARANOID_FLAG } from '../../db/paranoid-flag';
@@ -20,7 +20,7 @@ const PASSWORD = 'ring password from the old device';
 const CREDS = { pat: 'github_pat_newdevicetoken0123456789', repo: 'owner/ring-repo', password: PASSWORD };
 
 async function seedRemote(overrides: Partial<SyncData> = {}): Promise<void> {
-  const salt = generateSalt();
+  const salt = generateSyncSalt();
   const key = await deriveKey(PASSWORD, salt);
   const remoteList = { id: 'remote-list', name: 'FROM THE RING', type: 'tasks', order: 0, createdAt: 1, updatedAt: 1 } as TaskList;
   const plain: SyncData = {

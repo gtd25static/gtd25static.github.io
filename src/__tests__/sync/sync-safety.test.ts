@@ -12,7 +12,7 @@ import { resetSyncState, setupSyncCredentials } from '../helpers/sync-helpers';
 import { getFile, putFile } from '../../sync/github-api';
 import { toast } from '../../components/ui/Toast';
 import { forcePush, wipeAllData, SNAPSHOT_FILE } from '../../sync/sync-engine';
-import { deriveKey, generateSalt, cacheEncryptionKey } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, cacheEncryptionKey } from '../../sync/crypto';
 import { SYNC_VERSION } from '../../sync/version';
 import type { SyncData, Task } from '../../db/models';
 
@@ -38,7 +38,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   await resetSyncState();
   await setupSyncCredentials();
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('pw', testSalt);
   cacheEncryptionKey(testKey, testSalt);
 });

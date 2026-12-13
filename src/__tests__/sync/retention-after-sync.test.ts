@@ -26,7 +26,7 @@ vi.mock('../../sync/history-compaction', () => ({ maybeSquashDefaultBranch: vi.f
 
 import { getFile, putFile } from '../../sync/github-api';
 import { syncNow, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
 
 const DAY = 24 * 60 * 60 * 1000;
 let testKey: CryptoKey;
@@ -35,7 +35,7 @@ let remote: Map<string, { data: string; sha: string }>;
 let shaCounter = 0;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

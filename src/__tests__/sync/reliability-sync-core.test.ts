@@ -33,7 +33,7 @@ import { stampChangedFields } from '../../sync/field-timestamps';
 import { updateTask } from '../../hooks/use-tasks';
 import { updateSubtask } from '../../hooks/use-subtasks';
 import { updateTaskList } from '../../hooks/use-task-lists';
-import { cacheEncryptionKey, clearEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries, decryptChangeEntries } from '../../sync/crypto';
+import { cacheEncryptionKey, clearEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries, decryptChangeEntries } from '../../sync/crypto';
 
 let testKey: CryptoKey;
 let testSalt: string;
@@ -48,7 +48,7 @@ let duringApply: (() => Promise<void>) | null = null;
 const realPrepare = atRestWrites.prepareEntityRowsForAtRest;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 
@@ -201,7 +201,7 @@ describe('a remote merge does not revert a local edit committed under it', () =>
 
 describe('force push writes only under the key the remote was encrypted with', () => {
   it('refuses when the cached key does not open the remote verifier', async () => {
-    const otherSalt = generateSalt();
+    const otherSalt = generateSyncSalt();
     const otherKey = await deriveKey('the-new-password', otherSalt);
     await setRemote({ encryptionSalt: otherSalt, encryptionVerifier: await createVerifier(otherKey) });
     const before = remote.get(SNAPSHOT_FILE)!.sha;
@@ -221,7 +221,7 @@ describe('force push writes only under the key the remote was encrypted with', (
 
 describe('pending entries already on the remote', () => {
   it('re-pushes a pending entry whose remote copy no device can read (a flush across a key change)', async () => {
-    const otherKey = await deriveKey('a-password-from-before', generateSalt());
+    const otherKey = await deriveKey('a-password-from-before', generateSyncSalt());
     const entry = pendingEntry('dup');
     await setRemote({}, await encryptChangeEntries(otherKey, [entry]));
     await db.syncMeta.update('sync-meta', { lastPulledAt: Date.now() - 1000 });

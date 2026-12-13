@@ -1,37 +1,34 @@
-import { vi, describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { vi, describe, it, expect, beforeAll } from 'vitest';
 vi.setConfig({ testTimeout: 60_000 });
 
 import {
-  deriveKey, generateSalt, generateSyncSalt, encryptBlob, decryptBlob, encryptBytes, decryptBytes, encryptEntity, decryptEntity,
-  createVerifier, checkVerifier, writesLegacy, encryptLegacyBlob,
+  deriveKey, generateSyncSalt, encryptBlob, decryptBlob, encryptBytes, decryptBytes, encryptEntity, decryptEntity,
+  createVerifier, checkVerifier,
 } from '../../sync/crypto';
 import { ctx, isEnvelopeText, isEnvelopeBytes } from '../../crypto/envelope';
 import { isKeyringSalt } from '../../crypto/keys';
-import { __setWriteV2ForTests } from '../../crypto/suites';
 import { generateDek, wrapDek, unwrapDek, isPreEnvelopeWrap, generateGarbageSlot } from '../../db/vault-crypto';
 import { sealSharedBlob, decryptSharedBlob } from '../../sync/shared-blobs';
 import { classifyText, classifyBytes } from '../../crypto/audit';
 
 let v2Key: CryptoKey;
-let legacyKey: CryptoKey;
 
-// This build may still write the legacy formats; here the v2 writers are switched on.
-afterAll(() => __setWriteV2ForTests(false));
+/** A ciphertext as builds before envelopes wrote it: iv ‖ AES-GCM, no header, no additional data. */
+async function preEnvelope(key: CryptoKey, plain: Uint8Array): Promise<Uint8Array> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain as BufferSource))]);
+}
+const toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
 
 beforeAll(async () => {
-  __setWriteV2ForTests(true);
   const salt = generateSyncSalt();
   expect(isKeyringSalt(salt)).toBe(true);
   v2Key = await deriveKey('v2 writer password words', salt);
-  legacyKey = await deriveKey('legacy writer password', generateSalt());
 });
 
 describe('v2 writers', () => {
-  it('a keyring key writes envelopes; a PBKDF2 key keeps writing the legacy format', async () => {
-    expect(writesLegacy(v2Key)).toBe(false);
-    expect(writesLegacy(legacyKey)).toBe(true);
+  it('every key writes envelopes', async () => {
     expect(isEnvelopeText(await encryptBlob(v2Key, 'x', ctx('export')))).toBe(true);
-    expect(isEnvelopeText(await encryptBlob(legacyKey, 'x', ctx('export')))).toBe(false);
     // A random DEK (not a sync key) writes v2 too.
     expect(isEnvelopeBytes(await encryptBytes(await generateDek(), new Uint8Array([1]), ctx('blob-cache', 'b')))).toBe(true);
   });
@@ -44,9 +41,10 @@ describe('v2 writers', () => {
     await expect(decryptEntity(v2Key, a, 'subtask')).rejects.toBeTruthy();
   });
 
-  it('legacy record ciphertext still opens under the same key (unbound and bound)', async () => {
-    const unbound = await encryptLegacyBlob(v2Key, JSON.stringify({ title: 'OLD' }));
-    expect((await decryptEntity(v2Key, { id: 'X', _enc: unbound }, 'task')).title).toBe('OLD');
+  it('a record ciphertext from before envelopes is refused, even under the key that made it', async () => {
+    const old = toB64(await preEnvelope(v2Key, new TextEncoder().encode(JSON.stringify({ title: 'OLD' }))));
+    await expect(decryptEntity(v2Key, { id: 'X', _enc: old }, 'task')).rejects.toThrow(/retired format/);
+    await expect(decryptBlob(v2Key, old, ctx('export'))).rejects.toThrow(/retired format/);
   });
 
   it('a verifier is scoped: a vault check value is not a sync one', async () => {
@@ -85,22 +83,19 @@ describe('v2 writers', () => {
 
   it('the audit tells the formats apart', async () => {
     expect(classifyText(await encryptBlob(v2Key, 'x', ctx('export')))).toBe('v2');
-    expect(classifyText(await encryptBlob(legacyKey, 'x', ctx('export')))).toBe('legacy');
+    expect(classifyText(toB64(await preEnvelope(v2Key, new Uint8Array([1]))))).toBe('legacy');
     expect(classifyText(undefined)).toBeNull();
     expect(classifyBytes(await encryptBytes(v2Key, new Uint8Array([1]), ctx('blob-cache', 'a')))).toBe('v2');
-    expect(classifyBytes(await encryptBytes(legacyKey, new Uint8Array([1]), ctx('blob-cache', 'a')))).toBe('legacy');
+    expect(classifyBytes(await preEnvelope(v2Key, new Uint8Array([1])))).toBe('legacy');
   });
 
-  it('a legacy ciphertext whose random IV begins with the envelope header still opens', async () => {
+  it('a pre-envelope ciphertext whose random IV begins with the envelope header is refused, not misread', async () => {
     const plain = new TextEncoder().encode('COLLIDING');
     for (const suite of [0x02, 0x03, 0x7f]) {
       const iv = new Uint8Array([0x47, 0x54, 0x44, suite, ...crypto.getRandomValues(new Uint8Array(8))]);
-      const aad = new TextEncoder().encode('sharedBlob:x');
-      const bound = new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, v2Key, plain))]);
-      expect(await decryptBytes(v2Key, bound, ctx('shared-blob', 'x'), aad)).toEqual(plain);
-      const unbound = new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, v2Key, plain))]);
-      expect(await decryptSharedBlob(v2Key, unbound, 'x')).toEqual(plain);
-      expect(await decryptSharedBlob(v2Key, bound, 'x')).toEqual(plain);
+      const old = new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, v2Key, plain))]);
+      await expect(decryptSharedBlob(v2Key, old, 'x')).rejects.toBeTruthy();
+      await expect(decryptBytes(v2Key, old, ctx('shared-blob', 'x'))).rejects.toBeTruthy();
     }
   });
 });

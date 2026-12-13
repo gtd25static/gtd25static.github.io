@@ -13,7 +13,7 @@ import * as api from '../../sync/github-api';
 import { db } from '../../db';
 import { resetSyncState, setupSyncCredentials } from '../helpers/sync-helpers';
 import { fakeRepo } from '../helpers/fake-repo';
-import { deriveKey, generateSalt, cacheEncryptionKey } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, cacheEncryptionKey } from '../../sync/crypto';
 import {
   sharedBlobBlocker, canUploadSharedBlob, uploadSharedBlob, getSharedBlobBytes, blobPath, BLOB_BRANCH, KEEP_PATH,
   maybeCompactBlobBranch,
@@ -35,7 +35,7 @@ beforeEach(async () => {
   await resetSyncState();
   fakeRepo.reset();
   vi.clearAllMocks();
-  const salt = generateSalt();
+  const salt = generateSyncSalt();
   cacheEncryptionKey(await deriveKey('sync password', salt), salt);
 });
 

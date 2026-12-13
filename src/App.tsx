@@ -28,7 +28,6 @@ import { useBackgroundLock, DEFAULT_BACKGROUND_LOCK_SECONDS } from './hooks/use-
 import { useAppBadge } from './hooks/use-app-badge';
 import { ServiceWorkerProvider } from './hooks/use-service-worker';
 import { AppUpdatePrompt } from './components/banners/AppUpdatePrompt';
-import { CryptoMigrationDialog } from './components/banners/CryptoMigrationDialog';
 import { holdUnlockedPresence } from './lib/unlocked-presence';
 import { useLocalSettings, updateLocalSettings } from './hooks/use-settings';
 import { useRelaxedUnlock } from './hooks/use-relaxed-unlock';
@@ -83,10 +82,6 @@ export default function App() {
     <ServiceWorkerProvider>
       <ErrorBoundary fallback={null}>
         <AppUpdatePrompt />
-      </ErrorBoundary>
-      {/* Over the lock screen too: a Paranoid device re-seals inside its unlock. */}
-      <ErrorBoundary fallback={null}>
-        <CryptoMigrationDialog />
       </ErrorBoundary>
       <ErrorBoundary>
         {locked ? <LockScreen /> : busy ? <VaultBusyScreen /> : <UnlockedApp />}

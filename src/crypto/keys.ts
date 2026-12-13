@@ -1,8 +1,7 @@
 // The sync keyring: one password-based derivation, then one HKDF subkey per use.
 //
-// A sync salt names how it is used. The legacy salt is bare base64 (16 random
-// bytes) and means PBKDF2-SHA256, 600k iterations, the output used as the
-// content key and a second PBKDF2 for the registry MAC. A v2 salt is
+// A sync salt names how it is used. (Bare base64 salts — PBKDF2-SHA256, from
+// before 2026-12 — are not accepted any more.) A salt is
 //
 //   $g2a$m=<KiB>,t=<iterations>,p=<lanes>$<base64 of 16 random bytes>
 //
@@ -40,7 +39,7 @@ const LABELS = {
 /** HKDF label of the remote-unlock pre-shared key (remote-unlock-crypto). */
 export const HPKE_PSK_LABEL = 'gtd25/v2/hpke-psk';
 
-export type SaltScheme = { kind: 'legacy-pbkdf2'; salt: Uint8Array } | { kind: 'argon2id'; salt: Uint8Array; cost: Argon2Cost };
+export type SaltScheme = { kind: 'argon2id'; salt: Uint8Array; cost: Argon2Cost };
 
 /** A fresh v2 sync salt. */
 export function generateKeyringSalt(cost: Argon2Cost = SYNC_ARGON2): string {
@@ -54,8 +53,6 @@ export function isKeyringSalt(salt: string): boolean {
 
 /** Parse a sync salt; throws on anything malformed or outside this build's bounds. */
 export function parseSalt(salt: string): SaltScheme {
-  // Legacy salts are read as they always were (any base64), so none that opened before stops opening.
-  if (!isKeyringSalt(salt)) return { kind: 'legacy-pbkdf2', salt: base64ToBytes(salt) };
   const m = SCHEME_RE.exec(salt);
   if (!m) throw new Error('Unrecognised encryption salt');
   const cost: Argon2Cost = { memKiB: Number(m[1]), iterations: Number(m[2]), parallelism: Number(m[3]) };
@@ -83,6 +80,10 @@ async function deriveKeyring(password: string, scheme: Extract<SaltScheme, { kin
     parallelism: scheme.cost.parallelism,
     hashLength: 32,
   });
+  return keyringFromMaster(master);
+}
+
+async function keyringFromMaster(master: Uint8Array): Promise<SyncKeyring> {
   let base: CryptoKey;
   try {
     base = await crypto.subtle.importKey('raw', master as BufferSource, 'HKDF', false, ['deriveKey', 'deriveBits']);
@@ -96,6 +97,14 @@ async function deriveKeyring(password: string, scheme: Extract<SaltScheme, { kin
     crypto.subtle.deriveKey(hkdf(LABELS.registrySeal), base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
   ]);
   return { content, registryMac, registrySeal, base };
+}
+
+/** Tests only: a keyring straight from a master secret, without the Argon2id. */
+export async function __keyringFromMasterForTests(master: Uint8Array): Promise<SyncKeyring> {
+  const ring = await keyringFromMaster(master.slice());
+  ringOf.set(ring.content, ring);
+  ringOf.set(ring.registryMac, ring);
+  return ring;
 }
 
 /** 32 bytes for `label` from a keyring (e.g. the remote-unlock PSK). */
@@ -118,7 +127,6 @@ const ringOf = new WeakMap<CryptoKey, SyncKeyring>();
 
 export function deriveSyncKeyring(password: string, salt: string): Promise<SyncKeyring> {
   const scheme = parseSalt(salt);
-  if (scheme.kind !== 'argon2id') throw new Error('Not a keyring salt');
   const id = `${salt}\u0000${password}`;
   let ring = keyrings.get(id);
   if (ring) {

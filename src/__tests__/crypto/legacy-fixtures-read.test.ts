@@ -1,35 +1,29 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-// Argon2id (64 MiB) per unlock, PBKDF2 (600k) per repository key.
+// PBKDF2 (600k) per legacy export key.
 vi.setConfig({ testTimeout: 120_000 });
 vi.mock('../../sync/github-api', async () => (await import('../helpers/fake-repo')).fakeGitHubApi);
 
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { fakeRepo } from '../helpers/fake-repo';
-import { installWebAuthnMock, uninstallWebAuthnMock } from '../helpers/webauthn-mock';
-import { loadLegacyRepo, loadLegacyLaptop, legacyPhoneLocal, legacyExportZip, legacyExpected as X } from '../helpers/legacy-fixtures';
+import { loadLegacyRepo, loadLegacyLaptop, legacyExportZip, legacyExpected as X } from '../helpers/legacy-fixtures';
 import { parseImportZip } from '../../db/export-import';
-import { deriveKey, decryptSyncData, decryptChangeEntries, decryptBytes } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, decryptSyncData, decryptBytes, createVerifier, encryptBlob } from '../../sync/crypto';
 import { deriveRegistryMacKey } from '../../sync/remote-unlock-crypto';
-import { readAuthenticRegistry } from '../../sync/remote-unlock';
-import { SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
+import { SNAPSHOT_FILE } from '../../sync/sync-engine';
 import { BLOB_BRANCH, blobPath, decryptSharedBlob } from '../../sync/shared-blobs';
-import { BACKUP_FILES } from '../../sync/remote-backups';
 import * as vault from '../../db/vault';
-import { deriveVaultKek, LEGACY_KDF } from '../../db/vault-kdf';
+import { deriveVaultKek } from '../../db/vault-kdf';
 import { unwrapDek } from '../../db/vault-crypto';
-import { getLocalBackups, readLocalBackup } from '../../db/backup';
 import { auditDevice } from '../../crypto/audit';
 import { auditRepository } from '../../sync/repo-audit';
 import { ctx } from '../../crypto/envelope';
-import type { SyncData, ChangeEntry } from '../../db/models';
+import type { SyncData } from '../../db/models';
 
-// Everything the last pre-envelope build (bae7227) wrote — repository and a
-// Paranoid laptop with every extra — still opens in this build, with every key
-// that opened it then. Recorded by that build's own code (helpers/legacy-fixtures).
-
-const te = new TextDecoder();
-const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+// What the last pre-envelope build (bae7227) wrote, against a build that no
+// longer reads it (2026-12, once every device had moved): the repository's
+// formats are refused, not misread; what outlives the move — DEK wraps and
+// export ZIPs the user keeps — still opens; the audit still names the old formats.
 
 function allText(data: unknown): string {
   return JSON.stringify(data);
@@ -40,56 +34,38 @@ beforeEach(async () => {
   vault.__resetVaultStateForTests();
   localStorage.clear();
   fakeRepo.reset();
-  installWebAuthnMock();
 });
 
 afterEach(() => {
-  uninstallWebAuthnMock();
   vault.__resetVaultStateForTests();
   localStorage.clear();
 });
 
 describe('the legacy repository', () => {
-  it('opens: snapshot (bound and unbound rows), changelog, every file format, backups, registry', async () => {
+  it('is refused: its PBKDF2 salt derives no key, and no ciphertext of it opens under a current key', async () => {
     loadLegacyRepo();
-    const key = await deriveKey(X.syncPassword, X.salt);
+    await expect(deriveKey(X.syncPassword, X.salt)).rejects.toThrow(/no longer supports/);
+    await expect(deriveRegistryMacKey(X.syncPassword, X.salt)).rejects.toThrow(/no longer supports/);
 
+    const current = await deriveKey(X.syncPassword, generateSyncSalt());
     const snapshot = JSON.parse(fakeRepo.readText(SNAPSHOT_FILE)!) as SyncData;
-    const plain = await decryptSyncData(key, snapshot);
-    for (const m of X.markers) expect(allText(plain)).toContain(m);
-    expect(plain.tasks.find((t) => t.id === 't-unbound')?.title).toBe(X.unbound);
+    await expect(decryptSyncData(current, snapshot)).rejects.toThrow(/retired format/);
 
-    const changes = await decryptChangeEntries(key, JSON.parse(fakeRepo.readText(CHANGELOG_FILE)!) as ChangeEntry[]);
-    expect(allText(changes)).toContain(X.changelog);
-    expect(changes).toHaveLength(2);
-
-    for (const [blobId, content] of Object.entries(X.files)) {
+    for (const blobId of Object.keys(X.files)) {
       const bytes = fakeRepo.readBytes(blobPath(blobId), BLOB_BRANCH) ?? fakeRepo.readBytes(blobPath(blobId))!;
-      expect(te.decode(await decryptSharedBlob(key, bytes, blobId))).toBe(content);
+      await expect(decryptSharedBlob(current, bytes, blobId)).rejects.toThrow();
     }
-
-    for (const tier of Object.values(BACKUP_FILES)) {
-      const backup = await decryptSyncData(key, JSON.parse(fakeRepo.readText(tier)!) as SyncData);
-      expect(allText(backup)).toContain('TASK_ONE_TITLE');
-    }
-
-    const entries = await readAuthenticRegistry(X.pat, X.repo, await deriveRegistryMacKey(X.syncPassword, X.salt));
-    expect(entries.map((e) => e.name).sort()).toEqual(['My Phone', 'Work Laptop']);
   });
 
-  it('audits as entirely legacy', async () => {
+  it('still audits as entirely legacy', async () => {
     loadLegacyRepo();
     const report = await auditRepository(X.pat, X.repo);
     expect(report.legacy).toBeGreaterThan(20);
     expect(report.lines.every((l) => l.v2 === 0)).toBe(true);
-    const what = report.lines.map((l) => l.what);
-    for (const w of ['snapshot: records', 'changelog: changes', 'shared files', 'backups: records', 'device registry: entries', 'remote unlock exchanges']) {
-      expect(what).toContain(w);
-    }
   });
 });
 
-describe('legacy encrypted exports', () => {
+describe('legacy encrypted exports (a file the user keeps: still imported)', () => {
   it('import with the sync password, and with their own password', async () => {
     const viaSync = await parseImportZip(legacyExportZip('sync'), { syncPassword: X.syncPassword });
     for (const m of ['LIST_ALPHA', 'TASK_ONE_TITLE', 'SUBTASK_ONE', 'NODE_ROOT_LABEL']) expect(allText(viaSync)).toContain(m);
@@ -99,57 +75,70 @@ describe('legacy encrypted exports', () => {
   });
 });
 
+describe('an export ZIP is read in the format its salt names, and only in that one', () => {
+  async function zipOf(manifest: Record<string, unknown>, dataEnc: string): Promise<File> {
+    const JSZip = (await import('jszip')).default;
+    const zip = new JSZip();
+    zip.file('manifest.json', JSON.stringify({ format: 'gtd25-export', encrypted: true, exportVersion: 3, exportedAt: 1, keySource: 'passphrase', ...manifest }));
+    zip.file('data.enc', dataEnc);
+    return (await zip.generateAsync({ type: 'uint8array' })) as unknown as File;
+  }
+  const PW = 'an export password 42';
+  const oldStyle = async (key: CryptoKey, text: string) => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    return btoa(String.fromCharCode(...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text)))));
+  };
+
+  it('a current salt with a header-less payload does not open', async () => {
+    const salt = generateSyncSalt();
+    const key = await deriveKey(PW, salt);
+    const file = await zipOf({ salt, verifier: await createVerifier(key, 'export') }, await oldStyle(key, JSON.stringify({ exportVersion: 3 })));
+    await expect(parseImportZip(file, { getPassword: async () => PW })).rejects.toThrow(/could not decrypt/);
+  });
+
+  it('an old (bare) salt with an envelope payload does not open', async () => {
+    const salt = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(PW), 'PBKDF2', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: Uint8Array.from(atob(salt), (c) => c.charCodeAt(0)), iterations: 600_000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const file = await zipOf({ salt, verifier: await oldStyle(key, 'gtd25-encryption-check') }, await encryptBlob(key, JSON.stringify({ exportVersion: 3 }), ctx('export')));
+    await expect(parseImportZip(file, { getPassword: async () => PW })).rejects.toThrow(/could not decrypt/);
+  });
+});
+
 describe('the legacy Paranoid laptop', () => {
-  it('unlocks with the passphrase: content, pending change, backup, file cache, credentials', async () => {
-    await loadLegacyLaptop();
-    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
-    const text = allText({
-      lists: await db.taskLists.toArray(), tasks: await db.tasks.toArray(), subtasks: await db.subtasks.toArray(),
-      items: await db.sharedItems.toArray(), folders: await db.mindmapFolders.toArray(),
-      maps: await db.mindmaps.toArray(), nodes: await db.mindmapNodes.toArray(),
-    });
-    for (const m of X.markers) expect(text).toContain(m);
-    expect(allText(await db.changeLog.toArray())).toContain(X.pending);
-    const [backup] = await getLocalBackups();
-    expect(allText(await readLocalBackup(backup.key))).toContain('TASK_ONE_TITLE');
-    const cached = (await db.sharedBlobs.get('b-v2'))!;
-    expect(te.decode(await decryptBytes(vault.getDEK()!, cached.data as Uint8Array, ctx('blob-cache', 'b-v2')))).toBe(X.files['b-v2']);
-    expect(vault.getVaultSecrets()?.syncPassword).toBe(X.syncPassword);
-  });
-
-  it('unlocks with the security key', async () => {
-    await loadLegacyLaptop();
-    expect(await vault.unlockWithSecurityKey()).toBe(true);
-    expect(allText(await db.tasks.toArray())).toContain('TASK_ONE_TITLE');
-  });
-
-  it("unlocks with the remote-unlock key the phone holds", async () => {
-    await loadLegacyLaptop();
-    const ruk = b64((legacyPhoneLocal().remoteApproverFor as Record<string, { ruk: string }>)[X.laptop].ruk);
-    expect(await vault.unlockWithRemoteKey(ruk)).toBe(true);
-    expect(allText(await db.tasks.toArray())).toContain('TASK_ONE_TITLE');
-  });
-
-  it('slot 2 (written before slot binding) still opens with the secondary passphrase (checked without using it)', async () => {
+  it('its DEK wraps still open — slot 1 (bound) and slot 2 (from before slot binding) — to the same DEK', async () => {
     await loadLegacyLaptop();
     const row = (await db.vault.get('vault'))!;
-    expect(atob(row.wrappedDek2!).length).toBe(72);
-    const kek = await deriveVaultKek(X.secondary, row.passSalt, row.kdf ?? LEGACY_KDF);
-    const fromSlot2 = await unwrapDek(kek, row.wrappedDek2!, 'slot2');
-    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(true);
+    expect(atob(row.wrappedDek2!).length).toBe(72); // the unbound format
     const raw = async (k: CryptoKey) => new Uint8Array(await crypto.subtle.exportKey('raw', k));
-    expect(await raw(fromSlot2)).toEqual(await raw(vault.getDEK()!));
+    const fromSlot1 = await unwrapDek(await deriveVaultKek(X.passphrase, row.passSalt, row.kdf), row.dekWrappedByPass, 'slot1');
+    const fromSlot2 = await unwrapDek(await deriveVaultKek(X.secondary, row.passSalt, row.kdf), row.wrappedDek2!, 'slot2');
+    expect(await raw(fromSlot2)).toEqual(await raw(fromSlot1));
   });
 
-  it('audits as legacy everywhere, and says nothing about slot 2', async () => {
+  it('the right passphrase on its old-format vault is "unreadable", never a wrong passphrase counted toward the wipe', async () => {
+    await loadLegacyLaptop();
+    expect(await vault.unlockWithPassphrase(X.passphrase)).toBe(false);
+    expect(vault.getLastUnlockFailure()).toBe('corrupt-vault');
+    expect((await db.vault.get('vault'))?.failedUnlockAttempts ?? 0).toBe(0);
+  });
+
+  it('its at-rest ciphertext does not open any more', async () => {
+    await loadLegacyLaptop();
+    const row = (await db.vault.get('vault'))!;
+    const dek = await unwrapDek(await deriveVaultKek(X.passphrase, row.passSalt, row.kdf), row.dekWrappedByPass, 'slot1');
+    const cached = (await db.sharedBlobs.get('b-v2'))!;
+    await expect(decryptBytes(dek, cached.data as Uint8Array, ctx('blob-cache', 'b-v2'))).rejects.toThrow(/retired format/);
+  });
+
+  it('a vault with no recorded KDF (PBKDF2) is refused with a message, not opened', async () => {
+    await expect(deriveVaultKek(X.passphrase, 'AAAAAAAAAAAAAAAAAAAAAA==', undefined)).rejects.toThrow(/no longer supports/);
+  });
+
+  it('still audits as legacy, and says nothing about slot 2', async () => {
     await loadLegacyLaptop();
     const report = await auditDevice();
     expect(report.legacy).toBeGreaterThan(10);
-    expect(report.lines.every((l) => l.v2 === 0)).toBe(true);
     expect(JSON.stringify(report)).not.toMatch(/slot ?2|secondary|wrappedDek2/i);
-    const what = report.lines.map((l) => l.what);
-    for (const w of ['records (tasks)', 'pending changes', 'shared file cache', 'safety backups', 'vault: passphrase wrap', 'vault: security key wraps', 'vault: remote-unlock wraps', 'vault: stored credentials']) {
-      expect(what).toContain(w);
-    }
   });
 });

@@ -5,8 +5,10 @@ import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import * as vault from '../../db/vault';
 import * as ru from '../../sync/remote-unlock';
-import { generateIdentityKeys, publicIdentityOf, signPayload, eciesEncryptTo } from '../../sync/remote-unlock-crypto';
+import { generateIdentityKeys, publicIdentityOf, signPayload, hpkeSealTo } from '../../sync/remote-unlock-crypto';
 import type { LocalSettings } from '../../db/models';
+import { __keyringFromMasterForTests } from '../../crypto/keys';
+import { cacheEncryptionKey, clearEncryptionKey } from '../../sync/crypto';
 
 // In-memory GitHub mailbox. The fail* sets simulate unexpected backend errors (e.g. a GitHub
 // 5xx) on specific paths so we can assert that atomic operations stay consistent under them.
@@ -55,8 +57,10 @@ const PASS = 'remote unlock test passphrase';
 const REPO = 'me/repo';
 const PAT = 'ghp_test';
 
+// The registry MAC key of a sync keyring (it seals names with its sibling key),
+// minus the Argon2id.
 async function fastMacKey(seed = 9): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', new Uint8Array(32).fill(seed), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  return (await __keyringFromMasterForTests(new Uint8Array(32).fill(seed))).registryMac;
 }
 
 let macKey: CryptoKey;
@@ -149,6 +153,8 @@ beforeEach(async () => {
   panicSpy.mockClear();
   localStorage.removeItem(PARANOID_FLAG);
   localStorage.removeItem('gtd25-paranoid-key');
+  for (const k of ['gtd25-ruk-handout-salt', 'gtd25-ruk-upgrade-backoff', 'gtd25-ruk-upgrade-staged']) localStorage.removeItem(k);
+  clearEncryptionKey();
   await resetDb();
   vault.__resetVaultStateForTests();
   macKey = await fastMacKey();
@@ -206,6 +212,76 @@ describe('remote unlock: enrollment', () => {
     // The paranoid:true candidate is filtered out, leaving no eligible approver.
     await expect(ru.enableRemoteUnlock({ pat: PAT, repo: REPO, deviceId: LAP, deviceName: 'Lap', macKey }, [PHONE]))
       .rejects.toThrow(/eligible \(non-Paranoid\) approver/);
+  });
+});
+
+describe('remote unlock keeps itself in working order (after a sync, unlocked)', () => {
+  const lapCtx = () => ({ pat: PAT, repo: REPO, deviceId: LAP, deviceName: 'Work Laptop', macKey });
+  const KEYRING_SALT = `$g2a$m=65536,t=3,p=1$${btoa(String.fromCharCode(...new Uint8Array(16).fill(3)))}`;
+
+  async function unlockRoundTrip(): Promise<void> {
+    await actAsLaptop();
+    vault.lock();
+    await ru.requestRemoteUnlock(PAT, REPO, LAP);
+    await actAsPhone();
+    const pending = await ru.readPendingApproval(PAT, REPO, LAP);
+    await ru.approveRemoteUnlock(PAT, REPO, LAP, pending!.requestDigest);
+    await actAsLaptop();
+    expect((await ru.pollRemoteUnlock(PAT, REPO, LAP)).status).toBe('unlocked');
+  }
+
+  it('hands the key out again for a new repository key, and restores a lost request psk; then rests', async () => {
+    await enrollPair();
+    await actAsLaptop();
+    cacheEncryptionKey(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), KEYRING_SALT);
+    const inviteBefore = files[ru.approverInboxPath(PHONE)]?.data;
+
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(true); // a repository key it never handed out under
+    expect(files[ru.approverInboxPath(PHONE)]?.data).not.toBe(inviteBefore);
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(false); // done
+
+    await db.localSettings.update('local', { remoteUnlockRequestPsk: undefined });
+    await expect(ru.requestRemoteUnlock(PAT, REPO, LAP)).rejects.toThrow(/setting up again/);
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(true);
+    expect((await db.localSettings.get('local'))?.remoteUnlockRequestPsk?.current).toBeTruthy();
+    laptopLocal = await snapshotLocal();
+
+    await actAsPhone();
+    await ru.pollApproverInbox(PAT, REPO, PHONE, macKey);
+    phoneLocal = await snapshotLocal();
+    await unlockRoundTrip();
+  });
+
+  it('finishes a key the move to HPKE staged (some approvers may hold it), and leaves any other staged key alone', async () => {
+    await enrollPair();
+    await actAsLaptop();
+    cacheEncryptionKey(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), KEYRING_SALT);
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(true);
+
+    const other = crypto.getRandomValues(new Uint8Array(32));
+    await vault.stageNextRuk(other);
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(false); // an interrupted removal's: the user's retry
+
+    localStorage.setItem('gtd25-ruk-upgrade-staged', '1');
+    expect(await ru.maybeRehandoutRemoteUnlock(lapCtx())).toBe(true);
+    expect((await db.vault.get('vault'))?.rukNextWrappedByDek).toBeUndefined();
+    expect(Array.from((await vault.getRukRaw())!)).toEqual(Array.from(other));
+    expect(localStorage.getItem('gtd25-ruk-upgrade-staged')).toBeNull();
+    laptopLocal = await snapshotLocal();
+
+    await actAsPhone();
+    await ru.pollApproverInbox(PAT, REPO, PHONE, macKey);
+    phoneLocal = await snapshotLocal();
+    await unlockRoundTrip();
+  });
+
+  it('refuses, before staging anything, to hand a key to an approver whose build cannot read HPKE', async () => {
+    await enrollTwoApprovers();
+    await actAsLaptop();
+    // The tablet's entry says its build speaks nothing this one hands out.
+    await ru.publishRegistryEntry(PAT, REPO, await ru.buildRegistryEntry(PHONE2, 'Tablet', publicIdentityOf(phone2Identity), false, macKey, []));
+    await expect(ru.removeApprover(lapCtx(), PHONE)).rejects.toThrow(/Tablet.*older version/);
+    expect((await db.vault.get('vault'))?.rukNextWrappedByDek).toBeUndefined();
   });
 });
 
@@ -276,11 +352,11 @@ describe('remote unlock: full exchange', () => {
     expect(shown).not.toBeNull();
 
     // Attacker (backend/PAT writer) swaps the request file for one carrying attacker-
-    // controlled ECIES key material before the user clicks approve.
+    // controlled key material before the user clicks approve.
     const reqPath = ru.unlockReqPath(LAP);
     const genuine = JSON.parse(files[reqPath].data);
     const attackerKey = await generateIdentityKeys();
-    const attackerBlob = await eciesEncryptTo(attackerKey.ecdhPub, crypto.getRandomValues(new Uint8Array(32)));
+    const attackerBlob = { hpke: [await hpkeSealTo(attackerKey.ecdhPub, crypto.getRandomValues(new Uint8Array(32)), new TextEncoder().encode('x'))] };
     files[reqPath] = {
       data: JSON.stringify({ ...genuine, kForApprover: { ...genuine.kForApprover, [LAP]: attackerBlob } }),
       sha: 'swapped',

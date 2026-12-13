@@ -4,9 +4,10 @@ vi.setConfig({ testTimeout: 30_000 });
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { installWebAuthnMock, uninstallWebAuthnMock, prfOutputFor } from '../helpers/webauthn-mock';
-import { wrapDek, generateDek, isLegacyWrap, importKekFromBytes } from '../../db/vault-crypto';
+import { generateDek, isLegacyWrap, importKekFromBytes } from '../../db/vault-crypto';
 import { deriveVaultKek, type KdfParams } from '../../db/vault-kdf';
-import { generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
+import { generateSalt, encryptBlob, createVerifier } from '../../sync/crypto';
+import { wrapDekUnbound } from '../helpers/legacy-wraps';
 import {
   enableParanoid, lock, unlockWithPassphrase, unlockWithSecurityKey, unlockWithRemoteKey, isUnlocked,
   setSecondaryPassphrase, checkPassphrase, addSecurityKey, wrapDekWithRuk, __resetVaultStateForTests,
@@ -38,22 +39,25 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
-/** A vault as an older build wrote it: every wrap unbound. Rows stay plaintext (no key was active). */
+/**
+ * A vault whose wraps an older build wrote, unbound (what slot 2 may still be);
+ * the rest re-sealed since. Rows stay plaintext (no key was active).
+ */
 async function seedLegacyVault(withSecondary: boolean): Promise<CryptoKey> {
   const dek = await generateDek();
   const passSalt = generateSalt();
   const kekMain = await deriveVaultKek(REAL, passSalt, TEST_KDF);
   const slot2 = withSecondary
-    ? await wrapDek(await deriveVaultKek(SECONDARY, passSalt, TEST_KDF), dek)
-    : await wrapDek(await importKekFromBytes(crypto.getRandomValues(new Uint8Array(32))), await generateDek());
+    ? await wrapDekUnbound(await deriveVaultKek(SECONDARY, passSalt, TEST_KDF), dek)
+    : await wrapDekUnbound(await importKekFromBytes(crypto.getRandomValues(new Uint8Array(32))), await generateDek());
   await db.vault.put({
     id: 'vault',
-    dekWrappedByPass: await wrapDek(kekMain, dek),
+    dekWrappedByPass: await wrapDekUnbound(kekMain, dek),
     wrappedDek2: slot2,
     passSalt,
     kdf: TEST_KDF,
     prfSalt: generateSalt(),
-    verifier: await createLegacyVerifier(dek), // as an older build wrote it
+    verifier: await createVerifier(dek, 'vault'),
     secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
     idleTimeoutMinutes: 15,
     maxUnlockAttempts: 10,
@@ -133,7 +137,7 @@ describe('wraps written before binding', () => {
     const [key] = vault.securityKeys!;
     const dek = (await import('../../db/vault')).getDEK()!;
     const kek = await importKekFromBytes(prfOutputFor(base64ToBytes(vault.prfSalt!)));
-    await db.vault.update('vault', { securityKeys: [{ ...key, dekWrappedByPrf: await wrapDek(kek, dek) }] });
+    await db.vault.update('vault', { securityKeys: [{ ...key, dekWrappedByPrf: await wrapDekUnbound(kek, dek) }] });
     lock();
 
     expect(await unlockWithSecurityKey()).toBe(true);
@@ -148,7 +152,7 @@ describe('wraps written before binding', () => {
     const ruk = crypto.getRandomValues(new Uint8Array(32));
     await wrapDekWithRuk(ruk);
     const dek = (await import('../../db/vault')).getDEK()!;
-    await db.vault.update('vault', { dekWrappedByRuk: await wrapDek(await importKekFromBytes(ruk), dek) });
+    await db.vault.update('vault', { dekWrappedByRuk: await wrapDekUnbound(await importKekFromBytes(ruk), dek) });
     lock();
 
     expect(await unlockWithRemoteKey(ruk)).toBe(true);

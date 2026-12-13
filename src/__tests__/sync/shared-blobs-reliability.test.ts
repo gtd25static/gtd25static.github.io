@@ -10,7 +10,7 @@ import { db } from '../../db';
 import { fakeRepo } from '../helpers/fake-repo';
 import { resetSyncState, setupSyncCredentials } from '../helpers/sync-helpers';
 import { ensureBlobBranch, uploadSharedBlob, BLOB_BRANCH, blobPath, __resetBlobBranchEnsuredForTests } from '../../sync/shared-blobs';
-import { cacheEncryptionKey, deriveKey, generateSalt } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt } from '../../sync/crypto';
 
 const creds = { pat: 'ghp_test123', repo: 'user/repo' };
 
@@ -19,7 +19,7 @@ beforeEach(async () => {
   await setupSyncCredentials();
   fakeRepo.reset();
   __resetBlobBranchEnsuredForTests();
-  const salt = generateSalt();
+  const salt = generateSyncSalt();
   cacheEncryptionKey(await deriveKey('test-password', salt), salt);
 });
 

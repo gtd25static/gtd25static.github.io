@@ -310,9 +310,6 @@ export interface SyncMeta {
   unknownBlobsSeenAt?: Record<string, number>;
   // Periodic squash of the sync repo's default branch to bound git history growth.
   lastMainSquashAt?: number;
-  // When this device sealed the registry's legacy plaintext entries (device names,
-  // Paranoid flags) and squashed the history that still held them: once per device.
-  registrySealedAt?: number;
   // Set before this device's first upload to an empty repo, cleared when it
   // completes: an upload cut between its snapshot and its changelog is finished
   // by the next sync instead of being refused as an incomplete remote.
@@ -401,9 +398,6 @@ export interface LocalSettings {
   // When this device last rewrote its stored rows that were not plain at-rest
   // ciphertext (db/vault-migration rewriteLegacyAtRestRows) — once per device.
   atRestRewrittenAt?: number;
-  // Paranoid Mode: the at-rest store was re-sealed in this ciphertext format (2 =
-  // the v2 envelope, db/vault-reseal.ts) — every later unlock skips the scan.
-  atRestFormat?: number;
   // Paranoid Mode (device-local; not synced). Persistent record of the mode;
   // the synchronous gate flag lives in localStorage ('gtd25-paranoid').
   paranoidEnabled?: boolean;
@@ -484,7 +478,7 @@ export interface RemoteApproverInfo {
   // made it an approver. A wipe command signed before then is a leftover, not an order.
   addedAt?: number;
   // What its build speaks (from its registry entry, sealed): 'hpke1' = remote-unlock
-  // messages in HPKE (sync/remote-unlock-crypto). Absent: an older build, ECIES only.
+  // messages in HPKE (sync/remote-unlock-crypto). Absent: an older build, which this one cannot hand a key to.
   caps?: string[];
 }
 
@@ -514,8 +508,8 @@ export interface Vault {
   // Entering the duress passphrase re-keys the vault to decoy content — see db/vault-reinit.ts.
   wrappedDek2?: string;
   passSalt: string;               // salt for the passphrase KEK (both slots)
-  // How the passphrase KEK is derived. Absent => legacy PBKDF2 (pre-Argon2id);
-  // such vaults still unlock and are re-wrapped to Argon2id on next unlock.
+  // How the passphrase KEK is derived. Absent => PBKDF2 (pre-Argon2id), which
+  // this build no longer opens (db/vault-kdf.ts).
   kdf?: KdfParams;
   // Enrolled security keys (any one unlocks). Absent on pre-multi-key vaults,
   // which still carry the single legacy dekWrappedByPrf/webauthnCredentialId

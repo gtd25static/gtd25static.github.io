@@ -18,7 +18,7 @@ import { applyRemoteEntries } from '../../sync/change-log';
 import { resolveConflict } from '../../hooks/use-conflicts';
 import { updateTask } from '../../hooks/use-tasks';
 import { setVaultKeyProvider, clearVaultKeyProvider, setMigrationBypass } from '../../db/vault-middleware';
-import { deriveKey, generateSalt } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt } from '../../sync/crypto';
 
 const T0 = 1_000_000;  // last state both devices had
 const TA = 2_000_000;  // device A's edit
@@ -232,7 +232,7 @@ describe('at rest in Paranoid Mode', () => {
 
   it('both versions are stored encrypted', async () => {
     await resetDb();
-    const dek = await deriveKey('vault-dek', generateSalt());
+    const dek = await deriveKey('vault-dek', generateSyncSalt());
     localStorage.setItem('gtd25-paranoid', '1');
     setVaultKeyProvider(() => dek);
     await db.tasks.put(edited(row(), TA, { title: 'SECRET_A' }));

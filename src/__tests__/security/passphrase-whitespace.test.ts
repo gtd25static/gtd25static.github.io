@@ -1,12 +1,9 @@
 import { vi } from 'vitest';
-import { ctx } from '../../crypto/envelope';
 vi.setConfig({ testTimeout: 60_000 });
 import * as vaultKdf from '../../db/vault-kdf';
 import type { KdfParams } from '../../db/vault-kdf';
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
-import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, isUnlocked, confirmCurrentPassphrase, checkPassphrase,
   setSecondaryPassphrase, rekeyVault, changePassphrase, __resetVaultStateForTests,
@@ -94,29 +91,6 @@ describe('the lock screen', () => {
     expect(await unlockWithPassphrase(`  ${MAIN}  `)).toBe(true);
   });
 
-  it('upgrades a legacy vault under the passphrase itself, not the stray space', async () => {
-    await resetDb();
-    __resetVaultStateForTests();
-    localStorage.clear();
-    const dek = await generateDek();
-    const passSalt = generateSalt();
-    await db.vault.put({
-      id: 'vault',
-      dekWrappedByPass: await wrapDek(await deriveKey(MAIN, passSalt), dek),
-      passSalt,
-      verifier: await createLegacyVerifier(dek), // as an older build wrote it
-      secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
-      idleTimeoutMinutes: 15,
-      migrationState: 'done',
-    });
-    localStorage.setItem('gtd25-paranoid', '1');
-
-    expect(await unlockWithPassphrase(`${MAIN} `)).toBe(true);
-    expect((await vaultRow()).kdf?.algo).toBe('argon2id');
-
-    lock();
-    expect(await unlockWithPassphrase(MAIN)).toBe(true);
-  });
 });
 
 describe('the passphrase gate, the Check, and the re-key', () => {

@@ -15,7 +15,7 @@ vi.mock('../../sync/remote-backups', async () => ({
 
 import { getFile, putFile } from '../../sync/github-api';
 import { syncNow, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
 
 const mockGetFile = getFile as Mock;
 const mockPutFile = putFile as Mock;
@@ -24,7 +24,7 @@ let testKey: CryptoKey;
 let testSalt: string;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

@@ -5,14 +5,13 @@ import { resetDb } from '../helpers/db-helpers';
 import {
   ensureDeviceIdentity, getMailboxPat, setDeviceName, getDeviceName,
   buildRegistryEntry, isAuthenticEntry, publishRegistryEntry, readAuthenticRegistry,
-  publishOwnRegistryEntry, getRegistryMacKey, isSealedEntry, sealLegacyRegistryEntries, maybeSealRegistry,
+  publishOwnRegistryEntry, getRegistryMacKey, isSealedEntry,
   refreshManagedDeviceWipeStatuses, listEnrolledApprovers,
   REGISTRY_PATH, unlockReqPath, cmdPath,
 } from '../../sync/remote-unlock';
 import { generateIdentityKeys, publicIdentityOf, registryMac, registryEntryBytes, verifyRegistryMac } from '../../sync/remote-unlock-crypto';
-import { requestDefaultBranchSquash } from '../../sync/history-compaction';
-import { getFile } from '../../sync/github-api';
-import { cacheEncryptionKey, clearEncryptionKey, generateSalt } from '../../sync/crypto';
+import { cacheEncryptionKey, clearEncryptionKey, generateSyncSalt } from '../../sync/crypto';
+import { __keyringFromMasterForTests } from '../../crypto/keys';
 
 // Mock the GitHub transport so registry publish/read hit an in-memory file.
 let files: Record<string, { data: string; sha: string }> = {};
@@ -28,8 +27,10 @@ vi.mock('../../sync/github-api', () => ({
 vi.mock('../../sync/history-compaction', () => ({ requestDefaultBranchSquash: vi.fn(() => Promise.resolve()) }));
 
 // A fast HMAC key stands in for the (slow PBKDF2) syncPassword-derived registry key.
+// The registry MAC key of a sync keyring (it seals names with its sibling key),
+// minus the Argon2id.
 async function fakeMacKey(seed = 1): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', new Uint8Array(32).fill(seed), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  return (await __keyringFromMasterForTests(new Uint8Array(32).fill(seed))).registryMac;
 }
 
 beforeEach(async () => {
@@ -111,7 +112,7 @@ describe('remote-unlock: MAC-authenticated registry', () => {
 
   it('publishOwnRegistryEntry advertises a non-Paranoid device, discoverable under the same syncPassword', async () => {
     // Cache a sync salt (any AES key works — only the salt is used for the MAC KDF).
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
     cacheEncryptionKey(aes, salt);
     await db.localSettings.update('local', { deviceId: 'phone-x', githubRepo: 'me/repo', githubPat: 'pat', encryptionPassword: 'team-sync-pw' });
@@ -176,11 +177,10 @@ describe('remote-unlock: registry names and Paranoid flags travel sealed', () =>
     expect(short.name.length).toBe(long.name.length);
   });
 
-  it('still reads an entry written before sealing', async () => {
+  it('no longer reads an entry written before sealing (its name in the clear): it counts as absent', async () => {
     const mac = await fakeMacKey();
     files[REGISTRY_PATH] = { data: JSON.stringify({ 'dev-L': await legacyEntry('dev-L', 'Old Phone', true, mac) }), sha: 's' };
-    const [read] = await readAuthenticRegistry('pat', 'me/repo', mac);
-    expect(read).toMatchObject({ deviceId: 'dev-L', name: 'Old Phone', paranoid: true });
+    expect(await readAuthenticRegistry('pat', 'me/repo', mac)).toEqual([]);
   });
 
   it('drops a sealed entry that does not open, even with a valid MAC; and a tampered seal fails the MAC', async () => {
@@ -199,92 +199,6 @@ describe('remote-unlock: registry names and Paranoid flags travel sealed', () =>
     const moved = await legacyEntry('dev-B', a.name, false, mac);
     files[REGISTRY_PATH] = { data: JSON.stringify({ 'dev-B': moved }), sha: 's' };
     expect(await readAuthenticRegistry('pat', 'me/repo', mac)).toEqual([]);
-  });
-
-  it('sealLegacyRegistryEntries seals plaintext entries in place, keeps their time, and leaves the rest alone', async () => {
-    const mac = await fakeMacKey();
-    const legacy = await legacyEntry('dev-L', 'Old Phone', true, mac, 4242);
-    const sealed = await buildRegistryEntry('dev-S', 'New', publicIdentityOf(await generateIdentityKeys()), false, mac);
-    const forged = { ...(await legacyEntry('dev-F', 'Evil', false, await fakeMacKey(9))) };
-    const tomb = { deviceId: 'dev-X', removed: true, removedAt: 5, mac: 'kept-as-is' };
-    files[REGISTRY_PATH] = { data: JSON.stringify({ 'dev-L': legacy, 'dev-S': sealed, 'dev-F': forged, 'dev-X': tomb }), sha: 's' };
-
-    expect(await sealLegacyRegistryEntries('pat', 'me/repo', mac)).toBe(true);
-    const reg = JSON.parse(files[REGISTRY_PATH].data);
-    expect(files[REGISTRY_PATH].data).not.toContain('Old Phone');
-    expect(isSealedEntry(reg['dev-L'])).toBe(true);
-    expect(reg['dev-L'].updatedAt).toBe(4242); // "last seen" is not refreshed by sealing
-    expect(reg['dev-S']).toEqual(sealed);
-    expect(reg['dev-F']).toEqual(forged); // not ours to rewrite: still counts for nothing
-    expect(reg['dev-X']).toEqual(tomb);
-    const read = await readAuthenticRegistry('pat', 'me/repo', mac);
-    expect(read.find((e) => e.deviceId === 'dev-L')).toMatchObject({ name: 'Old Phone', paranoid: true, updatedAt: 4242 });
-
-    // Nothing left to seal: no write.
-    const before = files[REGISTRY_PATH].sha;
-    expect(await sealLegacyRegistryEntries('pat', 'me/repo', mac)).toBe(false);
-    expect(files[REGISTRY_PATH].sha).toBe(before);
-  });
-});
-
-describe('remote-unlock: maybeSealRegistry (once per device, after a sync)', () => {
-  async function setUpSync() {
-    const salt = generateSalt();
-    cacheEncryptionKey(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']), salt);
-    await db.localSettings.update('local', { deviceId: 'me', githubRepo: 'me/repo', githubPat: 'pat', encryptionPassword: 'team-sync-pw' });
-    await db.syncMeta.put({ id: 'sync-meta' } as never);
-    await ensureDeviceIdentity(); // takes part in the registry
-  }
-
-  it('a device that never took part in the registry does not touch the network for it', async () => {
-    await db.localSettings.update('local', { deviceId: 'me', githubRepo: 'me/repo', githubPat: 'pat', encryptionPassword: 'pw' });
-    await db.syncMeta.put({ id: 'sync-meta' } as never);
-    files[REGISTRY_PATH] = { data: '{}', sha: 's' };
-    await maybeSealRegistry('pat', 'me/repo');
-    expect(getFile).not.toHaveBeenCalled();
-    expect(requestDefaultBranchSquash).not.toHaveBeenCalled();
-  });
-
-  it('seals the legacy entries, has the next sync squash the history (once), and does nothing on later syncs', async () => {
-    await setUpSync();
-    const key = (await getRegistryMacKey())!;
-    const id = await generateIdentityKeys();
-    const base = { deviceId: 'old', name: 'Old Phone', ecdhPub: id.ecdhPub, ecdsaPub: id.ecdsaPub, paranoid: true, updatedAt: 7 };
-    files[REGISTRY_PATH] = { data: JSON.stringify({ old: { ...base, mac: await registryMac(key, registryEntryBytes(base)) } }), sha: 's' };
-
-    await maybeSealRegistry('pat', 'me/repo');
-    expect(files[REGISTRY_PATH].data).not.toContain('Old Phone');
-    expect(requestDefaultBranchSquash).toHaveBeenCalledTimes(1);
-    expect((await db.syncMeta.get('sync-meta'))?.registrySealedAt).toBeGreaterThan(0);
-
-    await maybeSealRegistry('pat', 'me/repo');
-    expect(requestDefaultBranchSquash).toHaveBeenCalledTimes(1);
-  });
-
-  it('asks for the squash even when another device already sealed everything (names an older build wrote since)', async () => {
-    await setUpSync();
-    const key = (await getRegistryMacKey())!;
-    const sealed = await buildRegistryEntry('x', 'X', publicIdentityOf(await generateIdentityKeys()), false, key);
-    files[REGISTRY_PATH] = { data: JSON.stringify({ x: sealed }), sha: 's' };
-    await maybeSealRegistry('pat', 'me/repo');
-    expect(requestDefaultBranchSquash).toHaveBeenCalledTimes(1);
-  });
-
-  it('no registry: marks itself done without a squash', async () => {
-    await setUpSync();
-    await maybeSealRegistry('pat', 'me/repo');
-    expect(requestDefaultBranchSquash).not.toHaveBeenCalled();
-    expect((await db.syncMeta.get('sync-meta'))?.registrySealedAt).toBeGreaterThan(0);
-  });
-
-  it('without the sync password (no key) it waits for a later sync', async () => {
-    await db.localSettings.update('local', { deviceId: 'me', githubRepo: 'me/repo', githubPat: 'pat' });
-    await db.syncMeta.put({ id: 'sync-meta' } as never);
-    await ensureDeviceIdentity();
-    files[REGISTRY_PATH] = { data: '{}', sha: 's' };
-    await maybeSealRegistry('pat', 'me/repo');
-    expect(requestDefaultBranchSquash).not.toHaveBeenCalled();
-    expect((await db.syncMeta.get('sync-meta'))?.registrySealedAt).toBeUndefined();
   });
 
 });

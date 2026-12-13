@@ -28,7 +28,7 @@ import {
   syncNow, wipeAllData, importData, forcePull, forcePush, restoreFromBackup, SNAPSHOT_FILE, CHANGELOG_FILE,
 } from '../../sync/sync-engine';
 import { BACKUP_FILES } from '../../sync/remote-backups';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
 import { toast } from '../../components/ui/Toast';
 
 let testKey: CryptoKey;
@@ -39,7 +39,7 @@ let failPut: ((path: string) => boolean) | null = null;
 let failGet: ((path: string) => boolean) | null = null;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

@@ -15,7 +15,7 @@ vi.mock('../../sync/remote-backups', async () => ({
 
 import { getFile, putFile } from '../../sync/github-api';
 import { syncNow, endSyncSession, SNAPSHOT_FILE } from '../../sync/sync-engine';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
 
 // Locking a Paranoid vault ends the sync session. A sync already past its network
 // round-trip must not go on to write what it fetched: while locked those rows
@@ -29,7 +29,7 @@ let testKey: CryptoKey;
 let testSalt: string;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

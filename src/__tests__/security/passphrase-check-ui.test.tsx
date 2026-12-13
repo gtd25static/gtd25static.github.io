@@ -96,7 +96,7 @@ describe('Check a passphrase (Settings)', () => {
   it('shows no answer when the vault locked during the check', async () => {
     const user = await renderSettings();
     const realDerive = vaultKdf.deriveVaultKek;
-    vi.spyOn(vaultKdf, 'deriveVaultKek').mockImplementation(async (pass: string, salt: string, kdf: KdfParams) => {
+    vi.spyOn(vaultKdf, 'deriveVaultKek').mockImplementation(async (pass: string, salt: string, kdf: KdfParams | undefined) => {
       const kek = await realDerive(pass, salt, kdf);
       lock();
       return kek;

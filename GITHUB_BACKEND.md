@@ -211,7 +211,7 @@ production (see the CSP lesson in §14).
 travel wherever the salt does and a later change is a new salt, not a new field:
 
 ```
-salt   = "$g2a$m=65536,t=3,p=1$" + base64(16 random bytes)       (bare base64 = legacy PBKDF2-600k)
+salt   = "$g2a$m=65536,t=3,p=1$" + base64(16 random bytes)       (bare base64 = PBKDF2-600k: refused since 2026-12-13)
 master = Argon2id(passphrase, salt bytes, m, t, p) → 32 bytes     (in a Web Worker: hash-wasm blocks its thread)
 keys   = HKDF-SHA256(master, salt = "<app>-sync-keyring-v2", info = "<app>/v2/<purpose>") per use
 ```
@@ -221,7 +221,10 @@ envelope — `"GTD" ‖ suite ‖ nonce ‖ AES-256-GCM`, text form `"g." + base
 `header ‖ purpose ‖ 0x00 ‖ binding` (record type:id, blob id, slot…), so it opens for nothing else. Large files use
 C2SP chunked encryption (Cobblestone) under an HKDF subkey. Moving an existing repository = a passphrase "change" to
 the same passphrase: other devices follow with the passphrase they store, older builds are stopped by the sync
-version. See `src/crypto/` and THREAT_MODEL.md.
+version. Then retire the old readers — but only once a read-only audit (count ciphertexts per format, device and
+repository, history included) is clean on every device, and keep the readers of what no audit sees: key wraps
+rewritten only when used (a secondary passphrase's slot), and export files the user keeps. See `src/crypto/` and
+THREAT_MODEL.md.
 
 ### Verifier
 

@@ -26,21 +26,11 @@ const KEEP_AWAKE_MS = 15_000;
  *  - a Paranoid vault does not lock meanwhile (a lock mid-way drops the
  *    credentials the rotation needs): every lock — idle, manual, hotkey,
  *    lock-when-hidden, another tab's — waits for it to end (db/vault
- *    holdVaultLock), content covered by this dialog. That is why the automatic
- *    move to the current format never starts by itself on a Paranoid device.
+ *    holdVaultLock), content covered by this dialog.
  */
-export function RotationProgressDialog({ progress, title, intro, device, labels }: {
-  progress: RotationProgress | null;
-  /** Step labels to use instead of the password change's. */
-  labels?: Partial<Record<RotationPhase, string>>;
-  /** Overrides for the automatic move to the current encryption format (CryptoMigrationDialog). */
-  title?: string;
-  intro?: string;
-  /** A device-only re-encryption: a count instead of the repository steps. */
-  device?: { done: number; total: number };
-}) {
+export function RotationProgressDialog({ progress }: { progress: RotationProgress | null }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const running = progress !== null || device !== undefined;
+  const running = progress !== null;
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -62,12 +52,10 @@ export function RotationProgressDialog({ progress, title, intro, device, labels 
     };
   }, [running]);
 
-  if (!progress && !device) return null;
-  const current = progress ? STEPS.findIndex((s) => s.phase === progress.phase) : -1;
+  if (!progress) return null;
+  const current = STEPS.findIndex((s) => s.phase === progress.phase);
   // The bar: whole steps done, plus the share of the files step under way.
-  const fraction = device
-    ? (device.total > 0 ? device.done / device.total : 0)
-    : (current + (progress?.phase === 'files' && progress.total ? (progress.done ?? 0) / progress.total : 0)) / STEPS.length;
+  const fraction = (current + (progress.phase === 'files' && progress.total ? (progress.done ?? 0) / progress.total : 0)) / STEPS.length;
   const percent = Math.max(2, Math.min(100, Math.round(fraction * 100)));
 
   return (
@@ -78,10 +66,12 @@ export function RotationProgressDialog({ progress, title, intro, device, labels 
       className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl backdrop:bg-black/60 dark:bg-zinc-900"
     >
       <h2 id="rotation-progress-title" className="text-lg font-medium text-zinc-900 dark:text-zinc-100">
-        {title ?? 'Changing the sync password'}
+        Changing the sync password
       </h2>
       <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
-        {intro ?? "Keep this window open, and don't lock the app, switch apps or turn the device off until this finishes — usually under a minute. Everything in your sync repository is being re-encrypted with the new password."}
+        Keep this window open, and don't lock the app, switch apps or turn the device off until this
+        finishes — usually under a minute. Everything in your sync repository is being re-encrypted with
+        the new password.
       </p>
       <div
         className="mt-4 h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700"
@@ -89,13 +79,10 @@ export function RotationProgressDialog({ progress, title, intro, device, labels 
       >
         <div className="h-full rounded-full bg-accent-500 transition-[width] duration-300" style={{ width: `${percent}%` }} />
       </div>
-      {device && (
-        <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">{Math.min(device.done, device.total)} of {device.total} items</p>
-      )}
-      {progress && <ol className="mt-4 space-y-2" role="list">
+      <ol className="mt-4 space-y-2" role="list">
         {STEPS.map((step, i) => {
           const state = i < current ? 'done' : i === current ? 'current' : 'pending';
-          const count = state === 'current' && step.phase === 'files' && progress?.total
+          const count = state === 'current' && step.phase === 'files' && progress.total
             ? ` ${Math.min((progress.done ?? 0) + 1, progress.total)}/${progress.total}`
             : '';
           return (
@@ -112,12 +99,12 @@ export function RotationProgressDialog({ progress, title, intro, device, labels 
                 {state === 'pending' && <span className="h-2 w-2 rounded-full bg-zinc-300 dark:bg-zinc-600" />}
               </span>
               <span className={state === 'pending' ? 'text-zinc-400 dark:text-zinc-500' : 'text-zinc-800 dark:text-zinc-100'}>
-                {labels?.[step.phase] ?? step.label}{count}
+                {step.label}{count}
               </span>
             </li>
           );
         })}
-      </ol>}
+      </ol>
     </dialog>
   );
 }

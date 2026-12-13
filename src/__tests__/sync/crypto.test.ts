@@ -1,19 +1,5 @@
 import {
-  generateSalt,
-  deriveKey,
-  encryptBlob,
-  decryptBlob,
-  encryptBytes,
-  decryptBytes,
-  encryptEntity,
-  decryptEntity,
-  encryptSyncData,
-  decryptSyncData,
-  encryptChangeEntries,
-  decryptChangeEntries,
-  createVerifier,
-  checkVerifier,
-  encryptLegacyBlob,
+  generateSyncSalt, deriveKey, encryptBlob, decryptBlob, encryptBytes, decryptBytes, encryptEntity, decryptEntity, encryptSyncData, decryptSyncData, encryptChangeEntries, decryptChangeEntries, createVerifier, checkVerifier,
 } from '../../sync/crypto';
 import { ctx } from '../../crypto/envelope';
 
@@ -26,7 +12,7 @@ let testKey: CryptoKey;
 let testSalt: string;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey(TEST_PASSWORD, testSalt);
 });
 
@@ -59,7 +45,7 @@ describe('encryptBlob / decryptBlob', () => {
   });
 
   it('throws with wrong key', async () => {
-    const wrongSalt = generateSalt();
+    const wrongSalt = generateSyncSalt();
     const wrongKey = await deriveKey('wrong-password', wrongSalt);
     const encrypted = await encryptBlob(testKey, 'secret', T);
     await expect(decryptBlob(wrongKey, encrypted, T)).rejects.toThrow();
@@ -363,7 +349,7 @@ describe('createVerifier / checkVerifier', () => {
 
   it('returns false with wrong key', async () => {
     const verifier = await createVerifier(testKey);
-    const wrongKey = await deriveKey('wrong', generateSalt());
+    const wrongKey = await deriveKey('wrong', generateSyncSalt());
     const ok = await checkVerifier(wrongKey, verifier);
     expect(ok).toBe(false);
   });
@@ -397,7 +383,7 @@ describe('encryptBytes / decryptBytes (binary)', () => {
   });
 
   it('fails to decrypt with the wrong key', async () => {
-    const wrongKey = await deriveKey('nope', generateSalt());
+    const wrongKey = await deriveKey('nope', generateSyncSalt());
     const enc = await encryptBytes(testKey, new Uint8Array([1, 2, 3]), T);
     await expect(decryptBytes(wrongKey, enc, T)).rejects.toThrow();
   });
@@ -482,11 +468,11 @@ describe('encryptEntity AAD record binding (ACR-005)', () => {
     await expect(decryptEntity(testKey, asSharedItem, 'sharedItem')).rejects.toThrow();
   });
 
-  it('still decrypts a legacy blob written without AAD (backward compatible)', async () => {
-    // Simulate a pre-AAD blob: the sensitive payload encrypted with no additionalData.
-    const legacyBlob = await encryptLegacyBlob(testKey, JSON.stringify({ title: 'legacy' }));
+  it('refuses a blob from before envelopes (no header, no additional data), under the very key that wrote it', async () => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, testKey, new TextEncoder().encode(JSON.stringify({ title: 'legacy' }))));
+    const legacyBlob = btoa(String.fromCharCode(...iv, ...ct));
     const row = { id: 'task-L', listId: 'l1', _enc: legacyBlob };
-    const out = await decryptEntity(testKey, row, 'task');
-    expect(out.title).toBe('legacy');
+    await expect(decryptEntity(testKey, row, 'task')).rejects.toThrow(/retired format/);
   });
 });

@@ -1,8 +1,8 @@
 // Asymmetric crypto for the Paranoid-Mode remote unlock & wipe feature.
 //
 // All public-key operations use WebCrypto P-256 (universally available, incl.
-// Safari): ECDH for "encrypt a secret TO a device" and ECDSA for "this command
-// came FROM a device". The module is pure plumbing — it holds no state and knows
+// Safari): HPKE (RFC 9180, DHKEM(P-256)) for "encrypt a secret TO a device" and
+// ECDSA for "this command came FROM a device". The module is pure plumbing — it holds no state and knows
 // nothing about the vault, the backend, or React.
 //
 // Trust model (see THREAT_MODEL.md): device identity public keys are distributed
@@ -12,7 +12,6 @@
 
 import { deriveSyncKeyring, isKeyringSalt, keyringOf } from '../crypto/keys';
 import { hpkeOpen, hpkeSeal, serializePublicJwk, MODE_BASE, MODE_PSK } from '../crypto/hpke';
-import { markLegacyWriteKey } from './crypto';
 
 // --- base64 helpers (mirror src/db/vault-crypto.ts) ---
 function bytesToBase64(bytes: Uint8Array): string {
@@ -41,7 +40,7 @@ export interface DeviceIdentity extends PublicIdentity {
 
 /**
  * Generate this device's long-term identity: a P-256 ECDH keypair (for receiving
- * ECIES-encrypted secrets) and a P-256 ECDSA keypair (for signing commands).
+ * HPKE-sealed secrets) and a P-256 ECDSA keypair (for signing commands).
  * Keys are returned as JWK so they can be persisted in localSettings.
  */
 export async function generateIdentityKeys(): Promise<DeviceIdentity> {
@@ -79,70 +78,15 @@ export async function verifyPayload(ecdsaPubJwk: JsonWebKey, sigBase64: string, 
   }
 }
 
-// --- ECIES (encrypt bytes TO a device's ECDH public key) ---
-//
-// Wire form (JSON, base64 fields): { epk: ephemeral ECDH public JWK, iv, ct }.
-// Sender makes an ephemeral ECDH keypair, does ECDH against the recipient public
-// key, HKDF-SHA256 expands the shared secret to an AES-256-GCM key, encrypts.
-// Forward-secret: the ephemeral private key is discarded, so a later compromise
-// of the recipient's long-term key still cannot be paired with a captured epk.
-
-export interface EciesBlob { epk: JsonWebKey; iv: string; ct: string }
-
-const HKDF_INFO = utf8.encode('gtd25-remote-unlock-ecies');
-
-async function deriveEciesKey(ecdhPriv: CryptoKey, ecdhPub: CryptoKey, usage: KeyUsage): Promise<CryptoKey> {
-  const sharedBits = await crypto.subtle.deriveBits({ name: 'ECDH', public: ecdhPub }, ecdhPriv, 256);
-  const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: HKDF_INFO as BufferSource },
-    hkdfKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    [usage],
-  );
-}
-
-export async function eciesEncryptTo(recipientEcdhPubJwk: JsonWebKey, plaintext: Uint8Array): Promise<EciesBlob> {
-  const recipientPub = await crypto.subtle.importKey('jwk', recipientEcdhPubJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-  const aesKey = await deriveEciesKey(eph.privateKey, recipientPub, 'encrypt');
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, plaintext as BufferSource);
-  const epk = await crypto.subtle.exportKey('jwk', eph.publicKey);
-  return { epk, iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) };
-}
-
-export async function eciesDecrypt(recipientEcdhPrivJwk: JsonWebKey, blob: EciesBlob): Promise<Uint8Array> {
-  const recipientPriv = await crypto.subtle.importKey('jwk', recipientEcdhPrivJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const ephPub = await crypto.subtle.importKey('jwk', blob.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const aesKey = await deriveEciesKey(recipientPriv, ephPub, 'decrypt');
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBytes(blob.iv) as BufferSource }, aesKey, base64ToBytes(blob.ct) as BufferSource);
-  return new Uint8Array(pt);
-}
-
 // --- Registry MAC (authenticates device identity keys) ---
 //
-// K_reg = PBKDF2-SHA256(syncPassword, salt, 600k) imported as an HMAC key. Only
-// fleet devices that know the syncPassword can mint/verify registry entries; a
-// PAT-only attacker cannot. PBKDF2 matches the sync KDF so brute-force economics
-// are no weaker than the content key. Derivation is done at enrollment, not on a
-// hot path.
+// K_reg = an HKDF subkey of the sync keyring (crypto/keys.ts): only fleet
+// devices that know the syncPassword can mint/verify registry entries; a
+// PAT-only attacker cannot.
 
-const PBKDF2_ITERATIONS = 600_000;
-
-export async function deriveRegistryMacKey(syncPassword: string, saltBase64: string): Promise<CryptoKey> {
-  // A v2 salt: the registry key is a sibling of the content key, from the same
-  // Argon2id derivation (crypto/keys.ts) — no second password-based derivation.
-  if (isKeyringSalt(saltBase64)) return (await deriveSyncKeyring(syncPassword, saltBase64)).registryMac;
-  const keyMaterial = await crypto.subtle.importKey('raw', utf8.encode(syncPassword), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: base64ToBytes(saltBase64) as BufferSource, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
-    keyMaterial,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign', 'verify'],
-  );
+export async function deriveRegistryMacKey(syncPassword: string, salt: string): Promise<CryptoKey> {
+  if (!isKeyringSalt(salt)) throw new Error('This repository uses a key derivation this app no longer supports');
+  return (await deriveSyncKeyring(syncPassword, salt)).registryMac;
 }
 
 export async function registryMac(macKey: CryptoKey, message: Uint8Array): Promise<string> {
@@ -158,21 +102,11 @@ export async function verifyRegistryMac(macKey: CryptoKey, macBase64: string, me
   }
 }
 
-/**
- * AES-GCM key that seals a registry entry's name and Paranoid flag, derived from
- * the registry MAC key (HKDF-Expand, one block: HMAC(K_reg, label || 0x01)), so
- * every device able to verify an entry can also read it, at no extra PBKDF2 cost.
- * The label holds no '|', so it never collides with an entry or tombstone MAC message.
- */
+/** AES-GCM key that seals a registry entry's name and Paranoid flag: the keyring's own subkey. */
 export async function deriveRegistrySealKey(macKey: CryptoKey): Promise<CryptoKey> {
-  // From a v2 keyring: its own HKDF subkey. Legacy (PBKDF2 registry key): the
-  // one-block expansion every older build computes, writing the legacy format.
   const ring = keyringOf(macKey);
-  if (ring) return ring.registrySeal;
-  const okm = await crypto.subtle.sign('HMAC', macKey, utf8.encode('gtd25-registry-seal-v1\u0001') as BufferSource);
-  const key = await crypto.subtle.importKey('raw', okm, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-  markLegacyWriteKey(key);
-  return key;
+  if (!ring) throw new Error('A registry key from the sync keyring is needed');
+  return ring.registrySeal;
 }
 
 // --- Verification code & fingerprint (human cross-checks) ---
@@ -232,7 +166,7 @@ export function registryEntryBytes(e: {
 
 export { bytesToBase64 as b64encode, base64ToBytes as b64decode };
 
-// --- HPKE (RFC 9180; replaces the ECIES above for devices that support it) ---
+// --- HPKE (RFC 9180) ---
 //
 // Suite DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-128-GCM (crypto/hpke.ts),
 // named in every blob so a later KEM (ML-KEM, once WebCrypto has it) is a new

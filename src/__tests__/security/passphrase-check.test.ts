@@ -182,7 +182,7 @@ describe('checkPassphrase while locked', () => {
   it('refuses to answer when the vault locked during the check', async () => {
     await setSecondaryPassphrase(SECONDARY);
     const realDerive = vaultKdf.deriveVaultKek;
-    vi.spyOn(vaultKdf, 'deriveVaultKek').mockImplementation(async (pass: string, salt: string, kdf: KdfParams) => {
+    vi.spyOn(vaultKdf, 'deriveVaultKek').mockImplementation(async (pass: string, salt: string, kdf: KdfParams | undefined) => {
       const kek = await realDerive(pass, salt, kdf);
       lock(); // idle lock / hotkey mid-derivation
       return kek;

@@ -602,6 +602,14 @@ export async function ensureDefaults() {
 
   // Copies an older build kept in localStorage move to IndexedDB first.
   await step('legacyBackups', adoptLegacyLocalBackups);
+  // Markers only the builds of 2026-12-12/13 wrote, while the encryption format
+  // moved; nothing reads them now. Dropped on every device, so none of them
+  // tells one device's past from another's.
+  await step('formatMarkers', async () => {
+    for (const key of ['gtd25-format', 'gtd25-crypto-move']) {
+      try { localStorage.removeItem(key); } catch { /* no storage */ }
+    }
+  });
   // Defer backup so it doesn't block initial render
   setTimeout(() => createLocalBackup({ reason: 'boot' }), 5000);
 }

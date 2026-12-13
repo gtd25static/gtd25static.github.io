@@ -42,11 +42,7 @@ import {
   type SyncProgress,
 } from '../../sync/sync-engine';
 import {
-  deriveKey,
-  generateSalt,
-  cacheEncryptionKey,
-  encryptSyncData,
-  createVerifier,
+  deriveKey, generateSyncSalt, cacheEncryptionKey, encryptSyncData, createVerifier,
 } from '../../sync/crypto';
 
 const mockGetFile = getFile as Mock;
@@ -57,7 +53,7 @@ let testKey: CryptoKey;
 let testSalt: string;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

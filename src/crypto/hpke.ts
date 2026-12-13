@@ -2,7 +2,7 @@
 // AES-128-GCM (suite 0x0010 / 0x0001 / 0x0001), modes base (0) and psk (1).
 // Checked against the RFC's test vectors (src/__tests__/crypto/hpke.test.ts).
 //
-// Why this and not the ECIES it replaces (sync/remote-unlock-crypto.ts): it is
+// Why this and not the hand-rolled ECIES it replaced (2026-12): it is
 // the standard construction Filippo Valsorda's "Right Answers" point to (they
 // want MLKEM768-X25519 as the KEM; WebCrypto has no ML-KEM yet, and the suite id
 // travels with every message so that KEM is a new id, not a new protocol). HPKE

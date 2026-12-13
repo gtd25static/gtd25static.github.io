@@ -132,8 +132,8 @@ const localMigrations: LocalMigration[] = [
     migrate: async () => {},
   },
   {
-    // No-op here: v13 changes ciphertext formats only. A Paranoid device's
-    // at-rest store is re-sealed inside its next unlock (db/vault-reseal.ts).
+    // No-op here: v13 changes ciphertext formats only (the builds of 2026-12-12/13
+    // re-sealed a Paranoid device's at-rest store inside its next unlock).
     fromVersion: 12,
     toVersion: 13,
     migrate: async () => {},

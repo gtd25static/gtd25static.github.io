@@ -1,14 +1,10 @@
 import { vi } from 'vitest';
-import { ctx } from '../../crypto/envelope';
 vi.setConfig({ testTimeout: 60_000 });
 import * as vaultKdf from '../../db/vault-kdf';
-import type { KdfParams } from '../../db/vault-kdf';
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { installWebAuthnMock, uninstallWebAuthnMock } from '../helpers/webauthn-mock';
 import { setMigrationBypass, decryptRow, type Row } from '../../db/vault-middleware';
-import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, unlockWithRemoteKey, unlockWithSecurityKey, isUnlocked, getDEK,
   rekeyVault, changePassphrase, checkPassphrase, setSecondaryPassphrase, setVaultSecrets, getVaultSecrets,
@@ -166,42 +162,6 @@ describe('rekeyVault rewrites the device under a new key', () => {
     lock();
     expect(await unlockWithPassphrase(REAL)).toBe(false);
     expect(await unlockWithPassphrase(ROTATED)).toBe(true);
-  });
-
-  it('upgrades a legacy PBKDF2 vault', async () => {
-    await resetDbWithoutBootBackup();
-    __resetVaultStateForTests();
-    localStorage.clear();
-    await seedRealContent(); // plaintext rows: no key was active
-    const dek = await generateDek();
-    const passSalt = generateSalt();
-    await db.vault.put({
-      id: 'vault',
-      dekWrappedByPass: await wrapDek(await deriveKey(REAL, passSalt), dek),
-      passSalt,
-      verifier: await createLegacyVerifier(dek), // as an older build wrote it
-      secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
-      idleTimeoutMinutes: 15,
-      migrationState: 'done',
-    });
-    localStorage.setItem('gtd25-paranoid', '1');
-    // Unlocked while Argon2id can't run, so the unlock-time upgrade fails and the vault stays legacy.
-    const realDerive = vaultKdf.deriveVaultKek;
-    const spy = vi.spyOn(vaultKdf, 'deriveVaultKek').mockImplementation(
-      (pass: string, salt: string, kdf: KdfParams) =>
-        kdf.algo === 'argon2id' ? Promise.reject(new Error('wasm blocked')) : realDerive(pass, salt, kdf),
-    );
-    expect(await unlockWithPassphrase(REAL)).toBe(true);
-    spy.mockRestore();
-    expect((await db.vault.get('vault'))?.kdf?.algo ?? 'pbkdf2').toBe('pbkdf2');
-
-    await rekeyVault(REAL);
-
-    expect((await db.vault.get('vault'))?.kdf?.algo).toBe('argon2id');
-    expect((await rawRows(db.tasks))[0]._enc).toBeTruthy(); // the plaintext rows are encrypted now
-    lock();
-    expect(await unlockWithPassphrase(REAL)).toBe(true);
-    expect((await db.tasks.get('t1'))?.title).toBe(TITLE);
   });
 
   it('carries the secrets over and mints a new verifier', async () => {

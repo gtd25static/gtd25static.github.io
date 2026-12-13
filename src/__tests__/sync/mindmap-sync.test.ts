@@ -4,7 +4,7 @@ import { makeChangeEntry, makeMindmapFolder, makeMindmap, makeMindmapNode } from
 import { applyRemoteEntries } from '../../sync/change-log';
 import { getLocalSnapshot } from '../../sync/sync-engine';
 import { cleanupSoftDeletes } from '../../sync/conflict-resolution';
-import { deriveKey, generateSalt, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
 import { SYNC_VERSION, isCompatibleVersion } from '../../sync/version';
 import { runRemoteMigrations } from '../../sync/migrations';
 import { runLocalMigrations } from '../../sync/local-migrations';
@@ -144,7 +144,7 @@ describe('mindmaps in snapshot + soft-delete cleanup', () => {
 
 describe('mindmap encryption', () => {
   it('encryptSyncData hides names/labels behind _enc and round-trips', async () => {
-    const key = await deriveKey('pw', generateSalt());
+    const key = await deriveKey('pw', generateSyncSalt());
     const data = {
       syncVersion: SYNC_VERSION,
       taskLists: [], tasks: [], subtasks: [],
@@ -173,7 +173,7 @@ describe('mindmap encryption', () => {
   });
 
   it('encryptChangeEntries hides node labels in changelog entries', async () => {
-    const key = await deriveKey('pw', generateSalt());
+    const key = await deriveKey('pw', generateSyncSalt());
     const node = makeMindmapNode({ id: 'n1', label: 'Changelog secret' });
     const entries = await encryptChangeEntries(key, [
       makeChangeEntry({ entityType: 'mindmapNode', entityId: 'n1', data: node as unknown as Record<string, unknown> }),

@@ -18,7 +18,7 @@ import { CHANGELOG_FILE, SNAPSHOT_FILE, syncNow } from '../../sync/sync-engine';
 import {
   enableParanoid, disableParanoid, lock, getVaultSecrets, __resetVaultStateForTests,
 } from '../../db/vault';
-import { createVerifier, deriveKey, encryptSyncData, generateSalt } from '../../sync/crypto';
+import { createVerifier, deriveKey, encryptSyncData, generateSyncSalt } from '../../sync/crypto';
 import { setMigrationBypass } from '../../db/vault-middleware';
 import type { SyncData, Task } from '../../db/models';
 
@@ -89,7 +89,7 @@ describe('paranoid sync credential routing', () => {
 
   it('pre-encrypts pulled snapshot rows before writing them in Paranoid Mode', async () => {
     await enableParanoid(PASS);
-    const salt = generateSalt();
+    const salt = generateSyncSalt();
     const syncKey = await deriveKey('syncpw', salt);
     const now = Date.now();
     const snapshot: SyncData = {

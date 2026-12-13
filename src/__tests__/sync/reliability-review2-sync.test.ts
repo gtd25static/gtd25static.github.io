@@ -50,7 +50,7 @@ vi.mock('../../db/backup', async (importOriginal) => {
 import { getFile, putFile, getFileConditional } from '../../sync/github-api';
 import { toast } from '../../components/ui/Toast';
 import { syncNow, wipeAllData, importData, cheapIdleProbe, forcePushHoldingLock, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
 import { createMindmap } from '../../hooks/use-mindmaps';
 import { updateTask } from '../../hooks/use-tasks';
 import { SYNC_VERSION } from '../../sync/version';
@@ -62,7 +62,7 @@ let remote: Map<string, { data: string; sha: string; etag?: string }>;
 let shaCounter = 0;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 
@@ -261,7 +261,7 @@ describe('B6: a merge that gave up', () => {
 
 describe('B8: a password change whose merge at the commit point gives up', () => {
   it('does not push over what other devices compacted meanwhile', async () => {
-    const oldSalt = generateSalt();
+    const oldSalt = generateSyncSalt();
     const oldKey = await deriveKey('old-password', oldSalt);
     const theirs = { ...SyncDataBase(), taskLists: [list('theirs')], encryptionSalt: oldSalt, encryptionVerifier: await createVerifier(oldKey) };
     remote.set(SNAPSHOT_FILE, { data: JSON.stringify(await encryptSyncData(oldKey, theirs)), sha: 'snap-old' });

@@ -1,10 +1,8 @@
 import type { SyncData, ChangeEntry } from '../db/models';
 import { ctx, sealText, openText, sealBytes, openBytes, isEnvelopeText, isEnvelopeBytes, type CryptoContext } from '../crypto/envelope';
-import { ACCEPT_LEGACY, writesV2 } from '../crypto/suites';
 import { deriveSyncKeyring, forgetKeyrings, generateKeyringSalt, isKeyringSalt } from '../crypto/keys';
 
 // --- Constants ---
-const PBKDF2_ITERATIONS = 600_000;
 const VERIFIER_PLAINTEXT = 'gtd25-encryption-check';
 
 // `fieldTimestamps` is on every list (SYNC_VERSION 7). Its KEYS are the field
@@ -124,7 +122,7 @@ export function getCachedEncryptionKey(): CryptoKey | null {
 
 // Whether a sync key may be cached right now. db/vault installs the real rule —
 // never while a Paranoid vault is locked: locking drops the key, and a derivation
-// still running at that moment (PBKDF2-600k, ~1 s) used to put it back afterwards.
+// still running at that moment (Argon2id, most of a second) used to put it back afterwards.
 let mayCacheKey: () => boolean = () => true;
 
 export function setSyncKeyCacheGuard(guard: () => boolean): void {
@@ -145,25 +143,9 @@ export function getCachedSalt(): string | null {
 // --- Primitives ---
 //
 // Every encrypt names what the ciphertext is for (a CryptoContext: purpose and
-// binding, see crypto/envelope.ts). A v2 envelope is authenticated with it and
-// opens for nothing else. `legacyAad` is what the same call bound before
-// envelopes existed: used to write while this key still writes the legacy
-// format, and to read ciphertext written then.
-
-// Keys whose ciphertext must stay readable by builds without envelopes: a sync
-// key derived from a legacy (PBKDF2) salt — the other devices of a repository
-// that has not moved to the v2 keyring may still run such a build.
-const legacyWriteKeys = new WeakSet<CryptoKey>();
-
-/** Make `key` write the legacy format (see legacyWriteKeys). */
-export function markLegacyWriteKey(key: CryptoKey): void {
-  legacyWriteKeys.add(key);
-}
-
-/** Whether ciphertext under `key` is written in the legacy, header-less format. */
-export function writesLegacy(key: CryptoKey): boolean {
-  return !writesV2() || legacyWriteKeys.has(key);
-}
+// binding, see crypto/envelope.ts): a v2 envelope is authenticated with it and
+// opens for nothing else. Ciphertext from before envelopes is not read here any
+// more (crypto/suites.ts says which readers outlive it, and where).
 
 function refuseLegacy(): never {
   throw new Error('Ciphertext in a retired format is no longer accepted');
@@ -180,143 +162,44 @@ export function generateSalt(): string {
  * own KDF.
  */
 export function generateSyncSalt(): string {
-  return writesV2() ? generateKeyringSalt() : generateSalt();
+  return generateKeyringSalt();
 }
 
 /**
- * The sync content key for a password and a salt. A v2 salt derives it from the
- * Argon2id keyring; a legacy one with PBKDF2-SHA256 (600k), as before — that key
- * keeps writing the legacy format.
+ * The sync content key for a password and a v2 (Argon2id keyring) salt. A
+ * legacy salt (PBKDF2) is refused: every repository has moved off it.
  */
-export async function deriveKey(password: string, saltBase64: string): Promise<CryptoKey> {
-  if (isKeyringSalt(saltBase64)) return (await deriveSyncKeyring(password, saltBase64)).content;
-  const encoder = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(password),
-    'PBKDF2',
-    false,
-    ['deriveKey'],
-  );
-
-  const salt = base64ToUint8(saltBase64);
-
-  const key = await crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt as BufferSource,
-      iterations: PBKDF2_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
-  // (A legacy vault's PBKDF2 KEK comes through here too and is marked as well:
-  // harmless, no wrap is ever written under it — the unlock that opens such a
-  // vault re-wraps it under an Argon2id KEK.)
-  markLegacyWriteKey(key);
-  return key;
+export async function deriveKey(password: string, salt: string): Promise<CryptoKey> {
+  if (!isKeyringSalt(salt)) throw new Error('This repository uses a key derivation this app no longer supports');
+  return (await deriveSyncKeyring(password, salt)).content;
 }
 
-async function legacyEncryptBytes(key: CryptoKey, bytes: Uint8Array, aad?: Uint8Array): Promise<Uint8Array> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv, ...(aad ? { additionalData: aad as BufferSource } : {}) },
-    key,
-    bytes as BufferSource,
-  );
-  // IV ‖ ciphertext
-  const result = new Uint8Array(iv.length + ciphertext.byteLength);
-  result.set(iv);
-  result.set(new Uint8Array(ciphertext), iv.length);
-  return result;
+/** Encrypt text -> a v2 text envelope. */
+export async function encryptBlob(key: CryptoKey, plaintext: string, c: CryptoContext): Promise<string> {
+  return sealText(key, plaintext, c);
 }
 
-async function legacyDecryptBytes(key: CryptoKey, data: Uint8Array, aad?: Uint8Array): Promise<Uint8Array> {
-  const iv = data.slice(0, 12);
-  const ciphertext = data.slice(12);
-  const plaintext = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv, ...(aad ? { additionalData: aad as BufferSource } : {}) },
-    key,
-    ciphertext as BufferSource,
-  );
-  return new Uint8Array(plaintext);
-}
-
-/** Encrypt text -> a v2 text envelope, or base64(iv ‖ ct) while `key` writes legacy. */
-export async function encryptBlob(key: CryptoKey, plaintext: string, c: CryptoContext, legacyAad?: Uint8Array): Promise<string> {
-  if (!writesLegacy(key)) return sealText(key, plaintext, c);
-  return uint8ToBase64(await legacyEncryptBytes(key, new TextEncoder().encode(plaintext), legacyAad));
-}
-
-/** Decrypt what encryptBlob wrote: a v2 envelope must have been made for `c`. */
-export async function decryptBlob(key: CryptoKey, base64Str: string, c: CryptoContext, legacyAad?: Uint8Array): Promise<string> {
-  if (isEnvelopeText(base64Str)) return openText(key, base64Str, c);
-  if (!ACCEPT_LEGACY) refuseLegacy();
-  return new TextDecoder().decode(await legacyDecryptBytes(key, base64ToUint8(base64Str), legacyAad));
+/** Decrypt what encryptBlob wrote: the envelope must have been made for `c`. */
+export async function decryptBlob(key: CryptoKey, text: string, c: CryptoContext): Promise<string> {
+  if (!isEnvelopeText(text)) refuseLegacy();
+  return openText(key, text, c);
 }
 
 // --- Binary (raw bytes) encryption ---
 // Key-agnostic: used with the sync key (wire) AND the Paranoid DEK (at rest).
 // Raw bytes (no base64 — the GitHub layer base64-encodes for transport, the
-// at-rest cache stores bytes directly): a v2 envelope, or iv(12) ‖ ct (legacy).
+// at-rest cache stores bytes directly): a v2 envelope.
 
-export async function encryptBytes(key: CryptoKey, bytes: Uint8Array, c: CryptoContext, legacyAad?: Uint8Array): Promise<Uint8Array> {
-  if (!writesLegacy(key)) return sealBytes(key, bytes, c);
-  return legacyEncryptBytes(key, bytes, legacyAad);
+export async function encryptBytes(key: CryptoKey, bytes: Uint8Array, c: CryptoContext): Promise<Uint8Array> {
+  return sealBytes(key, bytes, c);
 }
 
-export async function decryptBytes(key: CryptoKey, data: Uint8Array, c: CryptoContext, legacyAad?: Uint8Array): Promise<Uint8Array> {
-  if (isEnvelopeBytes(data)) {
-    try {
-      return await openBytes(key, data, c);
-    } catch (err) {
-      // A legacy ciphertext whose random IV happens to start with the magic
-      // (1 in 2^24) is still legacy: only then is the other reading tried.
-      if (!ACCEPT_LEGACY) throw err;
-    }
-  } else if (!ACCEPT_LEGACY) {
-    refuseLegacy();
-  }
-  return legacyDecryptBytes(key, data, legacyAad);
-}
-
-/** Text counterpart of encryptLegacyBytes (tests seeding old data; nothing else). */
-export async function encryptLegacyBlob(key: CryptoKey, plaintext: string, legacyAad?: Uint8Array): Promise<string> {
-  return uint8ToBase64(await legacyEncryptBytes(key, new TextEncoder().encode(plaintext), legacyAad));
-}
-
-/** Write the legacy, header-less format whatever the key (tests seeding old data; nothing else). */
-export async function encryptLegacyBytes(key: CryptoKey, bytes: Uint8Array, legacyAad?: Uint8Array): Promise<Uint8Array> {
-  return legacyEncryptBytes(key, bytes, legacyAad);
-}
-
-/**
- * Decrypt bytes written ONLY in the legacy format, with exactly `legacyAad`
- * (or none). For callers that try several legacy bindings in turn.
- */
-export async function decryptLegacyBytes(key: CryptoKey, data: Uint8Array, legacyAad?: Uint8Array): Promise<Uint8Array> {
-  if (!ACCEPT_LEGACY) refuseLegacy();
-  return legacyDecryptBytes(key, data, legacyAad);
+export async function decryptBytes(key: CryptoKey, data: Uint8Array, c: CryptoContext): Promise<Uint8Array> {
+  if (!isEnvelopeBytes(data)) refuseLegacy();
+  return openBytes(key, data, c);
 }
 
 // --- Per-entity encryption ---
-
-// AES-GCM additional-authenticated-data binding the sensitive-field blob to the record
-// it belongs to: the entity type + its id. The blob then can't be silently relocated
-// onto a different record (e.g. moving task A's encrypted title/description onto task B)
-// — a swap fails authentication and surfaces as unreadable rather than impersonating
-// B's content (ACR-005). Newly-written blobs carry this AAD; legacy blobs (written
-// before this change) have none and are still readable via the fallback below, gaining
-// the binding the next time the record is re-encrypted.
-const teAad = new TextEncoder();
-function entityAad(entityType: string, entity: Record<string, unknown>): Uint8Array | undefined {
-  const id = entity.id;
-  if (typeof id !== 'string' || id.length === 0) return undefined; // no stable id -> no binding
-  return teAad.encode(`${entityType}:${id}`);
-}
 
 /** The v2 binding of a record's ciphertext: its type and id ('' when it has none). */
 function entityContext(entityType: string, entity: Record<string, unknown>): CryptoContext {
@@ -339,8 +222,8 @@ export async function encryptEntity(
     }
   }
 
-  // Encrypt — bound to this record's type+id (the legacy format: only when an id is present).
-  const blob = await encryptBlob(key, JSON.stringify(sensitiveData), entityContext(entityType, entity), entityAad(entityType, entity));
+  // Encrypt — bound to this record's type and id.
+  const blob = await encryptBlob(key, JSON.stringify(sensitiveData), entityContext(entityType, entity));
 
   // Build result without sensitive fields
   const result: Record<string, unknown> = {};
@@ -364,21 +247,11 @@ export async function decryptEntity(
   // "already encrypted" and stored the real content beside it in plaintext.
   if (typeof entity._enc !== 'string') throw new Error(`Malformed ${entityType} record: _enc is not ciphertext`);
 
-  const aad = entityAad(entityType, entity);
   const blobId = `${entityType}\u0000${String(entity.id)}\u0000${entity._enc}`;
   let plaintext = rememberedPlaintext(key, blobId);
   if (plaintext === undefined) {
-    const c = entityContext(entityType, entity);
-    try {
-      // New blobs are bound to type+id; verify that binding. A v2 envelope opens
-      // with exactly its context or not at all — no fallback below applies to it.
-      plaintext = await decryptBlob(key, entity._enc, c, aad);
-    } catch (err) {
-      // Fallback for legacy blobs written before AAD binding (no additionalData). If there
-      // is no AAD to try, this was already the unbound attempt, so the error is genuine.
-      if (!aad || isEnvelopeText(entity._enc)) throw err;
-      plaintext = await decryptBlob(key, entity._enc, c);
-    }
+    // Bound to type+id: a ciphertext moved onto another record does not open.
+    plaintext = await decryptBlob(key, entity._enc, entityContext(entityType, entity));
     rememberPlaintext(key, blobId, plaintext);
   }
   const sensitiveData = JSON.parse(plaintext) as Record<string, unknown>;
@@ -520,11 +393,6 @@ export async function decryptChangeEntries(
 
 // --- Verifier ---
 
-/** A check value as builds before envelopes wrote it (tests seeding old data; nothing else). */
-export async function createLegacyVerifier(key: CryptoKey): Promise<string> {
-  return encryptLegacyBlob(key, VERIFIER_PLAINTEXT);
-}
-
 /** What a verifier checks: the sync key, a vault's DEK, an export's key. */
 export type VerifierScope = 'sync' | 'vault' | 'export';
 
@@ -549,13 +417,4 @@ function uint8ToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
-}
-
-function base64ToUint8(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
 }

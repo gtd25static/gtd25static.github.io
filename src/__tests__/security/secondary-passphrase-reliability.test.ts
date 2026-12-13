@@ -1,13 +1,8 @@
 import { vi } from 'vitest';
-import { ctx } from '../../crypto/envelope';
 vi.setConfig({ testTimeout: 30_000 });
-import * as vaultKdf from '../../db/vault-kdf';
-import type { KdfParams } from '../../db/vault-kdf';
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { setMigrationBypass } from '../../db/vault-middleware';
-import { wrapDek, generateDek } from '../../db/vault-crypto';
-import { deriveKey, generateSalt, encryptBlob, createLegacyVerifier } from '../../sync/crypto';
 import {
   enableParanoid, lock, unlockWithPassphrase, isUnlocked,
   setSecondaryPassphrase, changePassphrase, __resetVaultStateForTests,
@@ -92,32 +87,6 @@ describe('secondary passphrase survives main-passphrase changes', () => {
     expect(task.title).not.toContain('FIRE_THE_CFO');
   });
 
-  it('refuses to set one on a legacy PBKDF2 vault, whose KDF upgrade would orphan it', async () => {
-    // Legacy vault: PBKDF2 wrap and no kdf field. Unlocked while Argon2id can't run,
-    // so the unlock-time upgrade fails and the vault stays legacy while unlocked.
-    const dek = await generateDek();
-    const passSalt = generateSalt();
-    await db.vault.put({
-      id: 'vault',
-      dekWrappedByPass: await wrapDek(await deriveKey(REAL, passSalt), dek),
-      passSalt,
-      verifier: await createLegacyVerifier(dek), // as an older build wrote it
-      secrets: await encryptBlob(dek, JSON.stringify({}), ctx('vault-secrets')),
-      idleTimeoutMinutes: 15,
-      migrationState: 'done',
-    });
-    localStorage.setItem('gtd25-paranoid', '1');
-    const realDerive = vaultKdf.deriveVaultKek;
-    const spy = vi.spyOn(vaultKdf, 'deriveVaultKek').mockImplementation(
-      (pass: string, salt: string, kdf: KdfParams) =>
-        kdf.algo === 'argon2id' ? Promise.reject(new Error('wasm blocked')) : realDerive(pass, salt, kdf),
-    );
-    expect(await unlockWithPassphrase(REAL)).toBe(true);
-    spy.mockRestore();
-    expect((await db.vault.get('vault'))?.kdf?.algo ?? 'pbkdf2').toBe('pbkdf2');
-
-    await expect(setSecondaryPassphrase(SECONDARY)).rejects.toThrow(/main passphrase/i);
-  });
 });
 
 describe('secondary unlock leaves nothing behind outside the database', () => {
@@ -190,6 +159,7 @@ describe('secondary unlock leaves no sync history behind', () => {
     localStorage.setItem('gtd25-legacy-checked', '1');
     localStorage.setItem('gtd25-sync-dirty', '1');
     localStorage.setItem('gtd25-backup-daily-at', '123');
+    for (const key of ['gtd25-registry-pruned', 'gtd25-history-squashed', 'gtd25-ruk-handout-salt', 'gtd25-format']) localStorage.setItem(key, 'x');
     await enableParanoid(REAL);
 
     expect(await unlockWithSecondary()).toBe(true);
@@ -200,7 +170,7 @@ describe('secondary unlock leaves no sync history behind', () => {
     expect(local?.deviceId).toBeTruthy();
     expect(local?.deviceId).not.toBe('device-real');   // the id every real change was stamped with
     expect(local?.deviceName).toBe('Work laptop');     // a label the user picked, not content
-    for (const key of ['gtd25-legacy-checked', 'gtd25-sync-dirty', 'gtd25-backup-daily-at']) {
+    for (const key of ['gtd25-legacy-checked', 'gtd25-sync-dirty', 'gtd25-backup-daily-at', 'gtd25-registry-pruned', 'gtd25-history-squashed', 'gtd25-ruk-handout-salt', 'gtd25-format']) {
       expect(localStorage.getItem(key), key).toBeNull();
     }
   });

@@ -21,9 +21,9 @@ import { resetDb } from '../helpers/db-helpers';
 import { setupSyncCredentials, makeSharedItem } from '../helpers/sync-helpers';
 import * as gh from '../../sync/github-api';
 import {
-  compactBlobBranch, deleteSharedBlob, getSharedBlobBytes, maybeCompactBlobBranch, BLOB_BRANCH,
+  compactBlobBranch, deleteSharedBlob, getSharedBlobBytes, maybeCompactBlobBranch, sealSharedBlob, BLOB_BRANCH,
 } from '../../sync/shared-blobs';
-import { deriveKey, generateSalt, encryptLegacyBytes, cacheEncryptionKey, clearEncryptionKey } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt, cacheEncryptionKey, clearEncryptionKey } from '../../sync/crypto';
 
 const KEEP = 'gtd25-shared/.gtd25-keep';
 const entry = (path: string, sha: string) => ({ path, mode: '100644', type: 'blob' as const, sha });
@@ -139,10 +139,10 @@ describe('deleteSharedBlob', () => {
 describe('getSharedBlobBytes legacy fallback', () => {
   it('falls back to the default branch when the blob is not on the blob branch', async () => {
     await setupSyncCredentials();
-    const key = await deriveKey('pw', generateSalt());
+    const key = await deriveKey('pw', generateSyncSalt());
     cacheEncryptionKey(key, 'salt');
     const plaintext = new Uint8Array([5, 6, 7]);
-    const ciphertext = await encryptLegacyBytes(key, plaintext);
+    const ciphertext = await sealSharedBlob(key, plaintext, 'legacy-id');
 
     // First call (ref = blob branch) misses; second call (default branch) hits.
     mGetBinaryFile

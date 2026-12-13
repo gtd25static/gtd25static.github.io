@@ -15,14 +15,13 @@ import { resetSyncState, setupSyncCredentials, makeSharedItem, makeChangeEntry }
 import { fakeRepo } from '../helpers/fake-repo';
 import { rotateSyncKey, hasUnfinishedRotation, discardUnfinishedRotation, ROTATION_MARKER_FILE } from '../../sync/key-rotation';
 import {
-  deriveKey, generateSalt, createVerifier, checkVerifier, encryptLegacyBytes, decryptLegacyBytes,
-  encryptSyncData, decryptSyncData, cacheEncryptionKey, getCachedSalt, encryptChangeEntries, decryptChangeEntries,
+  deriveKey, generateSyncSalt, createVerifier, checkVerifier, encryptSyncData, decryptSyncData, cacheEncryptionKey, getCachedSalt, encryptChangeEntries, decryptChangeEntries,
 } from '../../sync/crypto';
 import { syncNow, endSyncSession, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { BLOB_BRANCH, KEEP_PATH, blobPath, blobAad, decryptSharedBlob, paddedLength, sealSharedBlob, sealedBlobLength } from '../../sync/shared-blobs';
+import { BLOB_BRANCH, KEEP_PATH, blobPath, decryptSharedBlob,  sealSharedBlob, sealedBlobLength } from '../../sync/shared-blobs';
 import { BACKUP_FILES } from '../../sync/remote-backups';
 import { publishOwnRegistryEntry, readAuthenticRegistry, buildRegistryEntry, REGISTRY_PATH, type RegistryTombstone } from '../../sync/remote-unlock';
-import { deriveRegistryMacKey, registryMac, registryEntryBytes, verifyRegistryMac } from '../../sync/remote-unlock-crypto';
+import { deriveRegistryMacKey, registryMac,  verifyRegistryMac } from '../../sync/remote-unlock-crypto';
 import { SYNC_VERSION } from '../../sync/version';
 
 // Changing the sync password rotates everything in the repo that the old key
@@ -49,7 +48,7 @@ const mockEndSyncSession = endSyncSession as Mock;
 
 async function seed(opts: { unreadableB2?: boolean } = {}) {
   await setupSyncCredentials({ encryptionPassword: OLD_PW });
-  oldSalt = generateSalt();
+  oldSalt = generateSyncSalt();
   oldKey = await deriveKey(OLD_PW, oldSalt);
   cacheEncryptionKey(oldKey, oldSalt);
 
@@ -75,9 +74,9 @@ async function seed(opts: { unreadableB2?: boolean } = {}) {
     fakeRepo.writeText(tier, JSON.stringify({ ...JSON.parse(snapshotJson), backedUpAt: 1 }));
   }
   fakeRepo.writeBytes(KEEP_PATH, new TextEncoder().encode('gtd25 shared folder blobs'), BLOB_BRANCH);
-  fakeRepo.writeBytes(blobPath('b1'), await encryptLegacyBytes(oldKey, PLAIN.b1), BLOB_BRANCH);
-  fakeRepo.writeBytes(blobPath('b2'), opts.unreadableB2 ? crypto.getRandomValues(new Uint8Array(40)) : await encryptLegacyBytes(oldKey, PLAIN.b2), BLOB_BRANCH);
-  fakeRepo.writeBytes(blobPath('b3'), await encryptLegacyBytes(oldKey, PLAIN.b3)); // before blobs had a branch
+  fakeRepo.writeBytes(blobPath('b1'), await sealSharedBlob(oldKey, PLAIN.b1, 'b1'), BLOB_BRANCH);
+  fakeRepo.writeBytes(blobPath('b2'), opts.unreadableB2 ? crypto.getRandomValues(new Uint8Array(40)) : await sealSharedBlob(oldKey, PLAIN.b2, 'b2'), BLOB_BRANCH);
+  fakeRepo.writeBytes(blobPath('b3'), await sealSharedBlob(oldKey, PLAIN.b3, 'b3')); // before blobs had a branch
   expect(await publishOwnRegistryEntry()).toBe(true); // under the old MAC
 }
 
@@ -120,7 +119,7 @@ describe('rotateSyncKey rotates the whole repo', () => {
       expect(await decryptSharedBlob(newKey, bytes!, blobId)).toEqual(plain);
       await expect(decryptSharedBlob(newKey, bytes!, 'other-id')).rejects.toBeTruthy();
       expect(bytes!.length).toBe(sealedBlobLength(plain.length)); // chunked v2 under the new (keyring) key
-      await expect(decryptLegacyBytes(oldKey, bytes!)).rejects.toBeTruthy();
+      await expect(decryptSharedBlob(oldKey, bytes!, blobId)).rejects.toBeTruthy();
     }
     expect(fakeRepo.historyLength(BLOB_BRANCH)).toBe(1);
     expect(fakeRepo.readBytes(blobPath('b3'))).toBeNull(); // gone from the default branch
@@ -253,7 +252,7 @@ describe('rotateSyncKey refuses before touching anything', () => {
     const snapshotBefore = fakeRepo.readText(SNAPSHOT_FILE);
     await expect(rotateSyncKey(NEW_PW)).rejects.toThrow(/changed while/);
     expect(fakeRepo.readText(SNAPSHOT_FILE)).toBe(snapshotBefore);
-    expect(await decryptLegacyBytes(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!)).toEqual(PLAIN.b1);
+    expect(await decryptSharedBlob(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!, 'b1')).toEqual(PLAIN.b1);
     expect((await db.localSettings.get('local'))?.encryptionPassword).toBe(OLD_PW);
     expect(getCachedSalt()).toBe(oldSalt);
   });
@@ -279,7 +278,7 @@ describe('rotateSyncKey stops before moving the shared files', () => {
 
     await expect(rotateSyncKey(NEW_PW)).rejects.toThrow(/newer version/);
     expect(fakeRepo.refs.get(BLOB_BRANCH)).toBe(blobBranchBefore);
-    expect(await decryptLegacyBytes(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!)).toEqual(PLAIN.b1);
+    expect(await decryptSharedBlob(oldKey, fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!, 'b1')).toEqual(PLAIN.b1);
   });
 });
 
@@ -332,7 +331,7 @@ describe('rotateSyncKey stopped before the files moved leaves nothing behind', (
   it('an unfinished change resumed here keeps its pin and mark whatever fails', async () => {
     await seed();
     // Pinned by an earlier attempt (its files may have moved since).
-    const newSalt = generateSalt();
+    const newSalt = generateSyncSalt();
     const pin = { newSalt, newVerifier: await createVerifier(await deriveKey(NEW_PW, newSalt)), startedAt: 1 };
     await db.syncMeta.update('sync-meta', { keyRotation: pin });
     fakeRepo.writeText(ROTATION_MARKER_FILE, JSON.stringify(pin));
@@ -349,16 +348,17 @@ describe('rotateSyncKey stopped before the files moved leaves nothing behind', (
 });
 
 describe('rotateSyncKey resumes', () => {
-  it('padding a file already under the new key but written without padding', async () => {
+  it('keeping a file already re-encrypted under the new key as it is', async () => {
     await seed();
-    const newSalt = generateSalt();
+    const newSalt = generateSyncSalt();
     const newKey = await deriveKey(NEW_PW, newSalt);
     await db.syncMeta.update('sync-meta', { keyRotation: { newSalt, newVerifier: await createVerifier(newKey), startedAt: 1 } });
-    fakeRepo.writeBytes(blobPath('b1'), await encryptLegacyBytes(newKey, PLAIN.b1, blobAad('b1')), BLOB_BRANCH);
+    const already = await sealSharedBlob(newKey, PLAIN.b1, 'b1');
+    fakeRepo.writeBytes(blobPath('b1'), already, BLOB_BRANCH);
 
     await rotateSyncKey(NEW_PW);
     const bytes = fakeRepo.readBytes(blobPath('b1'), BLOB_BRANCH)!;
-    expect(bytes.length).toBe(paddedLength(PLAIN.b1.length) + 28);
+    expect(bytes).toEqual(already);
     expect(await decryptSharedBlob(newKey, bytes, 'b1')).toEqual(PLAIN.b1);
   });
 
@@ -426,7 +426,7 @@ describe('rotateSyncKey resumes', () => {
 
   it('can discard an unfinished rotation', async () => {
     await seed();
-    await db.syncMeta.update('sync-meta', { keyRotation: { newSalt: generateSalt(), newVerifier: 'x', startedAt: 1 } });
+    await db.syncMeta.update('sync-meta', { keyRotation: { newSalt: generateSyncSalt(), newVerifier: 'x', startedAt: 1 } });
     expect(await hasUnfinishedRotation()).toBe(true);
     await discardUnfinishedRotation();
     expect(await hasUnfinishedRotation()).toBe(false);
@@ -473,7 +473,7 @@ describe('rotateSyncKey across devices and failures (reliability review)', () =>
 
   it('forgetting an unfinished change also clears its remote mark — and only its own', async () => {
     await seed();
-    const pin = { newSalt: generateSalt(), newVerifier: 'x', startedAt: 1 };
+    const pin = { newSalt: generateSyncSalt(), newVerifier: 'x', startedAt: 1 };
     await db.syncMeta.update('sync-meta', { keyRotation: pin });
     fakeRepo.writeText(ROTATION_MARKER_FILE, JSON.stringify({ newSalt: 'another-change', newVerifier: 'y', startedAt: 2 }));
     await discardUnfinishedRotation();
@@ -537,22 +537,18 @@ describe('rotateSyncKey across devices and failures (reliability review)', () =>
     expect(await verifyRegistryMac(newMac, tomb.mac, new TextEncoder().encode(`registry-tombstone|device-C|${removedAt}`))).toBe(true);
   });
 
-  it('re-seals names and Paranoid flags under the new key (entries from before sealing come out sealed)', async () => {
+  it('re-seals names and Paranoid flags under the new key', async () => {
     await seed();
     const oldMac = await deriveRegistryMacKey(OLD_PW, oldSalt);
     const reg = JSON.parse(fakeRepo.readText(REGISTRY_PATH)!) as Record<string, unknown>;
     const ids = { ecdhPub: { kty: 'EC' }, ecdsaPub: { kty: 'EC' } } as never;
     reg['device-B'] = await buildRegistryEntry('device-B', 'Sealed Phone', ids, true, oldMac);
-    const legacy = { deviceId: 'device-L', name: 'Legacy Laptop', ecdhPub: { kty: 'EC' }, ecdsaPub: { kty: 'EC' }, paranoid: true, updatedAt: 99 };
-    reg['device-L'] = { ...legacy, mac: await registryMac(oldMac, registryEntryBytes(legacy)) };
     fakeRepo.writeText(REGISTRY_PATH, JSON.stringify(reg), 'main', fakeRepo.sha(REGISTRY_PATH)!);
 
     await rotateSyncKey(NEW_PW);
     const { salt } = await newKeyFromRemote();
-    expect(fakeRepo.readText(REGISTRY_PATH)).not.toContain('Legacy Laptop');
     const authentic = await readAuthenticRegistry(PAT, REPO, await deriveRegistryMacKey(NEW_PW, salt));
     expect(authentic.find((e) => e.deviceId === 'device-B')).toMatchObject({ name: 'Sealed Phone', paranoid: true });
-    expect(authentic.find((e) => e.deviceId === 'device-L')).toMatchObject({ name: 'Legacy Laptop', paranoid: true, updatedAt: 99 });
     // The old key opens none of it any more.
     expect(await readAuthenticRegistry(PAT, REPO, oldMac)).toEqual([]);
   });
@@ -641,7 +637,7 @@ describe('rotateSyncKey — final review', () => {
 
   it('another device\'s unfinished change shows here (banner + Forget) when a different password is tried', async () => {
     await seed();
-    const otherSalt = generateSalt();
+    const otherSalt = generateSyncSalt();
     fakeRepo.writeText(ROTATION_MARKER_FILE, JSON.stringify({ newSalt: otherSalt, newVerifier: await createVerifier(await deriveKey(OTHER_PW, otherSalt)), startedAt: 1 }));
     await expect(rotateSyncKey(NEW_PW)).rejects.toThrow(/another device/);
     expect(await hasUnfinishedRotation()).toBe(true);
@@ -653,7 +649,7 @@ describe('rotateSyncKey — final review', () => {
 
   it('forgetting keeps the pin when the remote mark cannot be removed', async () => {
     await seed();
-    const pin = { newSalt: generateSalt(), newVerifier: 'v', startedAt: 1 };
+    const pin = { newSalt: generateSyncSalt(), newVerifier: 'v', startedAt: 1 };
     await db.syncMeta.update('sync-meta', { keyRotation: pin });
     fakeRepo.writeText(ROTATION_MARKER_FILE, JSON.stringify(pin));
     vi.spyOn(fakeRepo.api, 'deleteFile').mockRejectedValueOnce(new Error('GitHub API error deleting: 502'));
@@ -666,7 +662,7 @@ describe('rotateSyncKey — final review', () => {
     const realPutFile = fakeRepo.api.putFile;
     vi.spyOn(fakeRepo.api, 'putFile').mockImplementation(async (pat, repo, path, content, sha) => {
       if (path === ROTATION_MARKER_FILE && !sha) {
-        const s2 = generateSalt();
+        const s2 = generateSyncSalt();
         fakeRepo.writeText(ROTATION_MARKER_FILE, JSON.stringify({ newSalt: s2, newVerifier: await createVerifier(await deriveKey(OTHER_PW, s2)), startedAt: 2 }));
         throw new Error('CONFLICT');
       }

@@ -2,7 +2,7 @@ import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { cacheBlobLocal, getSharedBlobBytes } from '../../sync/shared-blobs';
 import { setVaultKeyProvider, clearVaultKeyProvider } from '../../db/vault-middleware';
-import { deriveKey, generateSalt } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt } from '../../sync/crypto';
 
 const PLAINTEXT = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
 
@@ -30,7 +30,7 @@ describe('shared blob at-rest cache', () => {
   });
 
   it('stores DEK-ENCRYPTED bytes when Paranoid is on, and round-trips on read', async () => {
-    const dek = await deriveKey('vault-dek', generateSalt());
+    const dek = await deriveKey('vault-dek', generateSyncSalt());
     localStorage.setItem('gtd25-paranoid', '1'); // a key is only active on a Paranoid device
     setVaultKeyProvider(() => dek);
 

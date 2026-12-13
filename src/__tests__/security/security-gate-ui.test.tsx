@@ -9,7 +9,7 @@ import '../setup-component';
 import { db } from '../../db';
 import { resetDb } from '../helpers/db-helpers';
 import { installWebAuthnMock, uninstallWebAuthnMock } from '../helpers/webauthn-mock';
-import { wrapDek, generateDek, importKekFromBytes, isLegacyWrap } from '../../db/vault-crypto';
+import {  generateDek, importKekFromBytes, isLegacyWrap } from '../../db/vault-crypto';
 import {
   enableParanoid, setSecondaryPassphrase, addSecurityKey, listSecurityKeys, isUnlocked, checkPassphrase,
   __resetVaultStateForTests,
@@ -19,6 +19,7 @@ import { ToastContainer } from '../../components/ui/Toast';
 import { ConfirmDialogContainer } from '../../components/ui/ConfirmDialog';
 import { PasswordPromptContainer } from '../../components/ui/PasswordPrompt';
 import type { Task } from '../../db/models';
+import { wrapDekUnbound } from '../helpers/legacy-wraps';
 
 // The passphrase gate in Settings on top of the real vault: anything that changes
 // how the vault opens asks for the main passphrase, refuses the secondary one,
@@ -172,7 +173,7 @@ describe('the secondary passphrase controls', () => {
 
   it('points out a slot 2 from before slot binding, until the secondary passphrase is set again', async () => {
     // A slot 2 as an older build wrote it (garbage or real: the notice cannot tell, by design).
-    const legacyGarbage = await wrapDek(await importKekFromBytes(crypto.getRandomValues(new Uint8Array(32))), await generateDek());
+    const legacyGarbage = await wrapDekUnbound(await importKekFromBytes(crypto.getRandomValues(new Uint8Array(32))), await generateDek());
     await db.vault.update('vault', { wrappedDek2: legacyGarbage });
     expect(isLegacyWrap(legacyGarbage)).toBe(true);
     const user = await renderSettings();

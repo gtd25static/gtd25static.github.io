@@ -29,7 +29,6 @@ export interface ImportData {
 
 const CURRENT_EXPORT_VERSION = 3;
 const EXPORT_FORMAT = 'gtd25-export';
-const PBKDF2_ITERATIONS = 600_000;
 
 // Resource limits for import — reject malicious/accidental oversized archives before
 // they can exhaust memory/CPU (ACR-011). Generous enough for any real backup.
@@ -48,7 +47,8 @@ export interface EncryptedManifest {
   encrypted: true;
   exportVersion: number;
   exportedAt: number;
-  // Informational: the salt itself names its derivation (crypto/keys.ts).
+  // Informational: the salt itself names its derivation (crypto/keys.ts); a bare
+  // base64 salt is a ZIP from before 2026-12 (PBKDF2, see legacyExport below).
   kdf: { name: 'PBKDF2'; hash: 'SHA-256'; iterations: number } | { name: 'Argon2id' };
   salt: string;
   verifier: string;
@@ -159,7 +159,7 @@ async function packageZip(payload: ExportPayload, opts?: ExportOptions): Promise
       encrypted: true,
       exportVersion: CURRENT_EXPORT_VERSION,
       exportedAt: payload.exportedAt,
-      kdf: isKeyringSalt(salt) ? { name: 'Argon2id' } : { name: 'PBKDF2', hash: 'SHA-256', iterations: PBKDF2_ITERATIONS },
+      kdf: { name: 'Argon2id' },
       salt,
       verifier: await createVerifier(key, 'export'),
       keySource,
@@ -222,12 +222,16 @@ async function decryptPayload(
   if (!encFile) throw new Error('Invalid backup: missing data.enc');
   const cipher = new TextDecoder().decode(await inflateWithin(encFile, MAX_DECODED_BYTES, 'Invalid backup: encrypted data is too large'));
 
+  // A ZIP from before 2026-12 is read in its own format: a file the user keeps
+  // is outside anything the app could have moved to the current one.
+  const format = isKeyringSalt(manifest.salt) ? currentExport : legacyExport;
+
   // Resolve a key: try the sync password first when the backup was encrypted
   // with it, otherwise prompt. A wrong password is caught by the verifier.
   let key: CryptoKey | null = null;
   if (manifest.keySource === 'sync' && opts?.syncPassword) {
-    const candidate = await deriveKey(opts.syncPassword, manifest.salt);
-    if (await checkVerifier(candidate, manifest.verifier, 'export')) key = candidate;
+    const candidate = await format.deriveKey(opts.syncPassword, manifest.salt);
+    if (await format.checkVerifier(candidate, manifest.verifier)) key = candidate;
   }
   if (!key) {
     if (!opts?.getPassword) {
@@ -235,8 +239,8 @@ async function decryptPayload(
     }
     const entered = await opts.getPassword(manifest);
     if (entered == null) throw new Error('Import cancelled');
-    const candidate = await deriveKey(entered, manifest.salt);
-    if (!(await checkVerifier(candidate, manifest.verifier, 'export'))) {
+    const candidate = await format.deriveKey(entered, manifest.salt);
+    if (!(await format.checkVerifier(candidate, manifest.verifier))) {
       throw new Error('Invalid backup: wrong password');
     }
     key = candidate;
@@ -244,7 +248,7 @@ async function decryptPayload(
 
   let decoded: string;
   try {
-    decoded = await decryptBlob(key, cipher, ctx('export'));
+    decoded = await format.decrypt(key, cipher);
   } catch {
     throw new Error('Invalid backup: could not decrypt data');
   }
@@ -257,6 +261,57 @@ async function decryptPayload(
   }
   return parsed;
 }
+
+interface ExportFormat {
+  deriveKey(password: string, salt: string): Promise<CryptoKey>;
+  checkVerifier(key: CryptoKey, verifier: string): Promise<boolean>;
+  decrypt(key: CryptoKey, cipher: string): Promise<string>;
+}
+
+const currentExport: ExportFormat = {
+  deriveKey,
+  checkVerifier: (key, verifier) => checkVerifier(key, verifier, 'export'),
+  decrypt: (key, cipher) => decryptBlob(key, cipher, ctx('export')),
+};
+
+// An export ZIP written before 2026-12: key = PBKDF2-SHA256 (600k) of the
+// password and a bare base64 salt; data.enc and the verifier = base64(iv ‖
+// AES-256-GCM ciphertext), no additional data. Read only — nothing writes it.
+const LEGACY_VERIFIER_PLAINTEXT = 'gtd25-encryption-check';
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function legacyDecrypt(key: CryptoKey, cipher: string): Promise<string> {
+  const bytes = base64ToBytes(cipher);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12));
+  return new TextDecoder().decode(plain);
+}
+
+const legacyExport: ExportFormat = {
+  async deriveKey(password, salt) {
+    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: base64ToBytes(salt) as BufferSource, iterations: 600_000, hash: 'SHA-256' },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt'],
+    );
+  },
+  async checkVerifier(key, verifier) {
+    try {
+      return (await legacyDecrypt(key, verifier)) === LEGACY_VERIFIER_PLAINTEXT;
+    } catch {
+      return false;
+    }
+  },
+  decrypt: legacyDecrypt,
+};
 
 function validatePayload(parsed: ExportPayload): ImportData {
   if (!parsed.exportVersion) {

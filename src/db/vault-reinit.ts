@@ -62,6 +62,18 @@ const SYNC_HISTORY_KEYS = [
   'gtd25-backup-hourly-fp',
   'gtd25-backup-daily-fp',
   'gtd25-backup-weekly-fp',
+  // After-sync housekeeping per repository key (sync/crypto-migration), and the
+  // remote-unlock hand-outs (sync/remote-unlock): each names this device's past
+  // with a repository or an approver.
+  'gtd25-registry-pruned',
+  'gtd25-registry-prune-backoff',
+  'gtd25-history-squashed',
+  'gtd25-ruk-handout-salt',
+  'gtd25-ruk-upgrade-backoff',
+  // Written by builds of 2026-12-12/13 only, while the formats moved; may still be here.
+  'gtd25-crypto-move',
+  'gtd25-ruk-upgrade-staged',
+  'gtd25-format',
 ];
 
 /**

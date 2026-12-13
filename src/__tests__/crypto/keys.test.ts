@@ -5,14 +5,14 @@ import {
   SYNC_ARGON2, HPKE_PSK_LABEL,
 } from '../../crypto/keys';
 import { argon2idBytes } from '../../crypto/argon2';
-import { deriveKey, generateSalt, generateSyncSalt, writesLegacy } from '../../sync/crypto';
+import { deriveKey, generateSyncSalt } from '../../sync/crypto';
 import { deriveRegistryMacKey, deriveRegistrySealKey } from '../../sync/remote-unlock-crypto';
 
 // Argon2id at 64 MiB, a few times per test.
 vi.setConfig({ testTimeout: 60_000 });
 
 describe('sync salts', () => {
-  it('a v2 salt names Argon2id and its cost; a bare one is legacy PBKDF2', () => {
+  it('a salt names Argon2id and its cost; a bare one (PBKDF2, retired) is refused', () => {
     const salt = generateKeyringSalt();
     expect(salt).toMatch(/^\$g2a\$m=65536,t=3,p=1\$[A-Za-z0-9+/]{22}==$/);
     expect(isKeyringSalt(salt)).toBe(true);
@@ -22,9 +22,9 @@ describe('sync salts', () => {
       expect(parsed.cost).toEqual(SYNC_ARGON2);
       expect(parsed.salt.length).toBe(16);
     }
-    const legacy = generateSalt();
+    const legacy = 'AAAAAAAAAAAAAAAAAAAAAA==';
     expect(isKeyringSalt(legacy)).toBe(false);
-    expect(parseSalt(legacy).kind).toBe('legacy-pbkdf2');
+    expect(() => parseSalt(legacy)).toThrow();
   });
 
   it('refuses parameters below the floor or above the ceiling (a repository writer chooses them)', () => {
@@ -63,8 +63,6 @@ describe('sync keyring', () => {
     expect(await deriveRegistryMacKey('correct horse battery staple', salt)).toBe(ring.registryMac);
     expect(await deriveRegistrySealKey(ring.registryMac)).toBe(ring.registrySeal);
     expect(keyringOf(ring.content)).toBe(ring);
-    // A keyring key writes envelopes.
-    expect(writesLegacy(ring.content)).toBe(false);
     expect(ring.content.extractable).toBe(false);
     expect(ring.registryMac.algorithm.name).toBe('HMAC');
   });
@@ -99,9 +97,8 @@ describe('sync keyring', () => {
     await expect(crypto.subtle.decrypt({ name: 'AES-GCM', iv }, b.content, ct)).rejects.toBeTruthy();
   });
 
-  it('a legacy salt still derives the PBKDF2 key, which writes the legacy format', async () => {
-    const key = await deriveKey('pw', generateSalt());
-    expect(writesLegacy(key)).toBe(true);
-    expect(keyringOf(key)).toBeUndefined();
+  it('a legacy (PBKDF2) salt derives no key', async () => {
+    await expect(deriveKey('pw', 'AAAAAAAAAAAAAAAAAAAAAA==')).rejects.toThrow(/no longer supports/);
+    await expect(deriveRegistryMacKey('pw', 'AAAAAAAAAAAAAAAAAAAAAA==')).rejects.toThrow(/no longer supports/);
   });
 });

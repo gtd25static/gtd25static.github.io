@@ -11,8 +11,8 @@
 // opens on another record. Every v2 ciphertext carries all three: there is no
 // "no AAD" variant to fall back to.
 //
-// Legacy (header-less) ciphertext is not handled here: each caller keeps its own
-// legacy reader, reached only while ACCEPT_LEGACY is on (see suites.ts).
+// Header-less ciphertext from before envelopes is not read here (suites.ts says
+// which readers of it outlive the move, and where).
 
 import { SUITE_AES256GCM, KNOWN_SUITES } from './suites';
 import { bytesToBase64, base64ToBytes, concatBytes, utf8 } from './bytes';

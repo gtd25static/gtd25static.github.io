@@ -3,7 +3,7 @@ vi.setConfig({ testTimeout: 20_000 }); // deriveRegistryMacKey uses PBKDF2-600k 
 import {
   generateIdentityKeys, publicIdentityOf,
   signPayload, verifyPayload,
-  eciesEncryptTo, eciesDecrypt,
+  hpkeSealTo, hpkeOpenWith,
   deriveRegistryMacKey, registryMac, verifyRegistryMac, registryEntryBytes,
   verificationCode, identityFingerprint,
   b64encode,
@@ -43,30 +43,32 @@ describe('remote-unlock-crypto: ECDSA sign/verify', () => {
   });
 });
 
-describe('remote-unlock-crypto: ECIES', () => {
+describe('remote-unlock-crypto: HPKE to a device', () => {
+  const info = enc('test info');
+
   it('round-trips a secret to the recipient and fails for the wrong recipient', async () => {
     const recipient = await generateIdentityKeys();
     const other = await generateIdentityKeys();
     const secret = crypto.getRandomValues(new Uint8Array(32));
 
-    const blob = await eciesEncryptTo(recipient.ecdhPub, secret);
-    const out = await eciesDecrypt(recipient.ecdhPriv, blob);
+    const blob = await hpkeSealTo(recipient.ecdhPub, secret, info);
+    const out = await hpkeOpenWith(recipient.ecdhPriv, recipient.ecdhPub, blob, info);
     expect(b64encode(out)).toBe(b64encode(secret));
 
     // a different recipient's private key cannot decrypt
-    await expect(eciesDecrypt(other.ecdhPriv, blob)).rejects.toBeTruthy();
+    await expect(hpkeOpenWith(other.ecdhPriv, other.ecdhPub, blob, info)).rejects.toBeTruthy();
   });
 
-  it('produces a fresh ephemeral key each call (forward secrecy)', async () => {
+  it('produces a fresh ephemeral key each call', async () => {
     const recipient = await generateIdentityKeys();
-    const a = await eciesEncryptTo(recipient.ecdhPub, enc('x'));
-    const b = await eciesEncryptTo(recipient.ecdhPub, enc('x'));
-    expect(a.epk.x).not.toBe(b.epk.x);
+    const a = await hpkeSealTo(recipient.ecdhPub, enc('x'), info);
+    const b = await hpkeSealTo(recipient.ecdhPub, enc('x'), info);
+    expect(a.enc).not.toBe(b.enc);
   });
 });
 
 describe('remote-unlock-crypto: registry MAC', () => {
-  const salt = b64encode(new Uint8Array(16).fill(7));
+  const salt = `$g2a$m=65536,t=3,p=1$${b64encode(new Uint8Array(16).fill(7))}`; // a keyring salt (Argon2id)
   const entry = {
     deviceId: 'dev-1', name: 'Work Laptop',
     ecdhPub: { kty: 'EC', crv: 'P-256', x: 'aaa', y: 'bbb' } as JsonWebKey,

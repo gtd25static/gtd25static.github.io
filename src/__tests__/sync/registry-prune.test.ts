@@ -7,7 +7,7 @@ import { resetSyncState } from '../helpers/sync-helpers';
 import * as ru from '../../sync/remote-unlock';
 import { generateIdentityKeys, publicIdentityOf, deriveRegistryMacKey, registryMac } from '../../sync/remote-unlock-crypto';
 import { generateKeyringSalt } from '../../crypto/keys';
-import { generateSalt } from '../../sync/crypto';
+import { generateSyncSalt } from '../../sync/crypto';
 import { auditRepository } from '../../sync/repo-audit';
 import { db } from '../../db';
 import { setupSyncCredentials } from '../helpers/sync-helpers';
@@ -31,7 +31,7 @@ beforeEach(async () => {
 describe('pruneUnreadableRegistryEntries', () => {
   it('drops entries that do not authenticate or open; keeps authentic ones and tombstones', async () => {
     const current = await deriveRegistryMacKey('the sync password here', generateKeyringSalt());
-    const older = await deriveRegistryMacKey('the sync password here', generateSalt()); // a key long gone
+    const older = await deriveRegistryMacKey('the sync password here', generateSyncSalt()); // a key long gone
     const id = publicIdentityOf(await generateIdentityKeys());
 
     await ru.publishRegistryEntry(PAT, REPO, await ru.buildRegistryEntry('phone', 'Phone', id, false, current));
@@ -43,7 +43,7 @@ describe('pruneUnreadableRegistryEntries', () => {
     fakeRepo.writeText(ru.REGISTRY_PATH, JSON.stringify(reg));
 
     const before = (await auditRepository(PAT, REPO)).lines.find((l) => l.what === 'device registry: entries');
-    expect(before).toMatchObject({ v2: 2, legacy: 2 }); // old-tablet (sealed under the old key) and garbage
+    expect(before).toMatchObject({ v2: 3, legacy: 1 }); // old-tablet (sealed under another key) is current-format; garbage is not
 
     expect(await ru.pruneUnreadableRegistryEntries(PAT, REPO, current)).toBe(2);
     const after = JSON.parse(fakeRepo.readText(ru.REGISTRY_PATH)!) as Record<string, unknown>;

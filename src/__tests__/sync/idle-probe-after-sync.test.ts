@@ -26,7 +26,7 @@ vi.mock('../../sync/history-compaction', () => ({ maybeSquashDefaultBranch: vi.f
 
 import { getFile, putFile, getFileConditional } from '../../sync/github-api';
 import { syncNow, cheapIdleProbe, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData } from '../../sync/crypto';
 import { SYNC_VERSION } from '../../sync/version';
 
 let testKey: CryptoKey;
@@ -38,7 +38,7 @@ let probes: string[];
 const etagOf = (sha: string) => `W/"${sha}"`;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

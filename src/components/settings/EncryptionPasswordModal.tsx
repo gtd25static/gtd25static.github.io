@@ -60,7 +60,7 @@ export function EncryptionPasswordModal() {
           return;
         }
         // Block weak sync passwords: this is the single secret protecting ALL synced
-        // data at the backend, where PBKDF2 makes offline guessing cheapest (ACR-014).
+        // data at the backend, where offline guessing is cheapest (ACR-014).
         const strength = checkSecretStrength(password, 'sync');
         if (!strength.ok) {
           setError(strength.reason!);

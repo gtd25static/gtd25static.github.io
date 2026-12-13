@@ -172,14 +172,14 @@ describe('the sync token check', () => {
 });
 
 describe('a shared file\'s bytes are bound to its id', () => {
-  it('bytes moved to another file\'s place do not open there; old unbound files still open', async () => {
-    const { blobAad, decryptSharedBlob } = await import('../../sync/shared-blobs');
-    const { encryptLegacyBytes } = await import('../../sync/crypto');
+  it('bytes moved to another file\'s place do not open there; files from before envelopes do not open at all', async () => {
+    const { sealSharedBlob, decryptSharedBlob } = await import('../../sync/shared-blobs');
     const key = await syncKey();
-    const a = await encryptLegacyBytes(key, new TextEncoder().encode('file A'), blobAad('A'));
+    const a = await sealSharedBlob(key, new TextEncoder().encode('file A'), 'A');
     expect(new TextDecoder().decode(await decryptSharedBlob(key, a, 'A'))).toBe('file A');
     await expect(decryptSharedBlob(key, a, 'B')).rejects.toBeTruthy();
-    const legacy = await encryptLegacyBytes(key, new TextEncoder().encode('old file'));
-    expect(new TextDecoder().decode(await decryptSharedBlob(key, legacy, 'C'))).toBe('old file');
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const legacy = new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode('old file')))]);
+    await expect(decryptSharedBlob(key, legacy, 'C')).rejects.toBeTruthy();
   });
 });

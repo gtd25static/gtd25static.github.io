@@ -26,7 +26,7 @@ vi.mock('../../sync/history-compaction', () => ({ maybeSquashDefaultBranch: vi.f
 
 import { getFile, putFile, RateLimitError } from '../../sync/github-api';
 import { syncNow, wipeAllData, forcePush, setSyncProgressCallback, SNAPSHOT_FILE, CHANGELOG_FILE, type SyncProgress } from '../../sync/sync-engine';
-import { cacheEncryptionKey, clearEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
+import { cacheEncryptionKey, clearEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
 import { classifySyncError } from '../../sync/sync-errors';
 import { toast } from '../../components/ui/Toast';
 import { SYNC_VERSION } from '../../sync/version';
@@ -54,7 +54,7 @@ function file(data: string) {
 }
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 

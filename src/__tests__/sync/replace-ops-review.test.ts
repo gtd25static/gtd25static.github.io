@@ -26,7 +26,7 @@ vi.mock('../../sync/history-compaction', () => ({ maybeSquashDefaultBranch: vi.f
 
 import { getFile, putFile } from '../../sync/github-api';
 import { syncNow, wipeAllData, importData, forcePush, forcePull, SNAPSHOT_FILE, CHANGELOG_FILE } from '../../sync/sync-engine';
-import { cacheEncryptionKey, deriveKey, generateSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
+import { cacheEncryptionKey, deriveKey, generateSyncSalt, createVerifier, encryptSyncData, decryptSyncData, encryptChangeEntries } from '../../sync/crypto';
 import { toast } from '../../components/ui/Toast';
 
 let testKey: CryptoKey;
@@ -37,7 +37,7 @@ let onPut: ((path: string, data: string) => void | Promise<void>) | null = null;
 let failAfterPut: ((path: string) => boolean) | null = null;
 
 beforeAll(async () => {
-  testSalt = generateSalt();
+  testSalt = generateSyncSalt();
   testKey = await deriveKey('test-password', testSalt);
 });
 
