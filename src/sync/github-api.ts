@@ -46,6 +46,34 @@ const SECONDARY_LIMIT_WAIT_MS = 60_000;
 // helpers (which live under /git/... rather than /contents/...). The timeout
 // scales with the request body unless the caller sets one (a download's size is
 // only known to the caller).
+// --- Transient failures ---
+//
+// GitHub answers a request now and then with a 502/503/504 (or a 500), or the
+// connection drops or stalls: errors that a second try, a moment later, does
+// not get. Each used to fail the whole operation it was part of — a sync, a
+// key change, the move to the current encryption format, a remote-unlock
+// hand-out — which then waited minutes to start over. Every request is now
+// tried up to RETRY_DELAYS_MS.length + 1 times, after a short, jittered wait.
+//
+// Writes too, because every write here is safe to repeat: Contents writes name
+// the sha they replace (a repeat of one that did land meets a 409, the
+// "CONFLICT" every caller already re-reads and resolves; a delete that did
+// land meets a 404, accepted), and Git Data writes are content-addressed (the
+// same blob, tree or commit again) or set a ref to the same commit. Not
+// retried: 4xx (the request itself is the problem), rate limits (their own
+// handling, below), a caller's abort, keepalive requests (the page is going).
+const RETRY_DELAYS_MS = [400, 1500];
+const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
+
+function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms * (1 + Math.random() * 0.5));
+    const onAbort = () => { clearTimeout(timer); reject(signal!.reason); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function apiFetch(
   pat: string,
   url: string,
@@ -53,7 +81,29 @@ async function apiFetch(
   signal?: AbortSignal,
   keepalive?: boolean,
   timeoutMs?: number,
-) {
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const last = keepalive || attempt >= RETRY_DELAYS_MS.length;
+    try {
+      const resp = await apiFetchOnce(pat, url, options, signal, keepalive, timeoutMs);
+      if (last || !TRANSIENT_STATUS.has(resp.status)) return resp;
+    } catch (err) {
+      // A caller's abort, a rate limit, or out of tries: as it was.
+      if (last || signal?.aborted || err instanceof RateLimitError) throw err;
+      // Otherwise a network failure (TypeError) or this request's own timeout.
+    }
+    await sleepUnlessAborted(RETRY_DELAYS_MS[attempt], signal);
+  }
+}
+
+async function apiFetchOnce(
+  pat: string,
+  url: string,
+  options?: RequestInit,
+  signal?: AbortSignal,
+  keepalive?: boolean,
+  timeoutMs?: number,
+): Promise<Response> {
   const budget = timeoutMs ?? transferTimeoutMs(typeof options?.body === 'string' ? options.body.length : 0);
   // keepalive requests outlive the page — skip timeout/abort signal
   const fetchSignal = keepalive
